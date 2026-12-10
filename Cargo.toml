@@ -1,6 +1,6 @@
 [package]
 name = "cotuner"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Automatic per-core Curve Optimizer tuner for AMD Ryzen 7000 (Zen 4)"
 license = "MIT"
@@ -10,6 +10,7 @@ repository = "https://github.com/lahudra/CoTuner"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",

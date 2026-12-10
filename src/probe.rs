@@ -12,7 +12,7 @@ const CAP_FILE: &str = "powercap-restore.txt";
 
 fn powercfg(args: &[&str]) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
-    let o = Command::new("powercfg")
+    let o = Command::new(crate::sys::sys_tool("powercfg.exe"))
         .args(args)
         .creation_flags(0x0800_0000)
         .output()

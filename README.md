@@ -104,6 +104,13 @@ cargo build --release
 
 Rust 1.100 or newer, Windows (MSVC toolchain).
 
+## Security notes
+
+CoTuner runs as administrator, so it is careful about what it starts:
+- Windows tools (`tar`, `schtasks`, `wevtutil`, `powercfg`) are always started from System32 by full path, never looked up next to the exe (where a planted `tar.exe` in your Downloads folder would otherwise win).
+- The bundled Prime95 and y-cruncher are checked against their official SHA-256 hashes before every launch; stray DLLs next to them are removed and modified files are restored from the copy inside the exe.
+- While a tuning run is in progress, a logon task (`CoTuner Resume`) starts `cotuner.exe` with admin rights after a crash. It is removed when the run finishes or on `cotuner reset`. Keep the exe in a folder only you write to while tuning.
+
 ## Disclaimer
 
 Undervolting and stress testing are at your own risk. Finding a limit means crashing the PC on purpose a few times; unsaved work will be lost. CoTuner only writes volatile values that reset on reboot, but always keep a stable fallback in BIOS.

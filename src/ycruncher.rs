@@ -16,6 +16,16 @@ use std::time::{Duration, Instant};
 
 static ARCHIVE: &[u8] = include_bytes!("../third_party/y-cruncher/y-cruncher.7z");
 pub const VERSION: &str = "0.8.7.9547b";
+/// SHA-256 of the official v0.8.7.9547b binaries we ship: checked before every launch.
+const FILES: &[(&str, &str)] = &[
+    ("19-ZN2 ~ Kagari.exe", "6c245a9c26d269c5ba3f66d92e91b3abea41743727996c29fe5bee07e290fe01"),
+    ("22-ZN4 ~ Kizuna.exe", "63413c70bf143ee50f86016157baf4ebe89eb4032bcaf2f0406b8f215479ee51"),
+    ("24-ZN5 ~ Komari.exe", "9214957b5714ded07872bea4f2252a356afc11a76a13fc2d98dfeec46b40e14e"),
+    ("CilkWrapper.dll", "8f5eb02c1cc9054b64c7355baa38300cf2eddf5ef7d42c4b7603975a860ed3b8"),
+    ("TbbWrapper.dll", "abf0eced67aff21d85d8f533597afbedb2cd2cbd5d804c1fa0d40ebcbe8bf2b5"),
+    ("cilkrts20.dll", "d9365c1a83c21801aab3001ac47850b2677ce72e722a9109ab176ad1a60f3890"),
+    ("tbb12.dll", "9e439505b9d487737decdf6ebec872f1b25298c7b452a9894f8d8ff0ca549c08"),
+];
 const NO_WINDOW: u32 = 0x0800_0000;
 pub const TESTS: [&str; 8] = ["BKT", "BBP", "SFTv4", "SNT", "SVT", "FFTv4", "N63", "VT3"];
 
@@ -78,7 +88,7 @@ impl YCruncher {
         std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
         let arc = root.join("y-cruncher.7z");
         std::fs::write(&arc, ARCHIVE).map_err(|e| format!("y-cruncher: {e}"))?;
-        let st = Command::new("tar.exe")
+        let st = Command::new(crate::sys::sys_tool("tar.exe"))
             .arg("-xf")
             .arg(&arc)
             .arg("-C")
@@ -114,6 +124,16 @@ impl YCruncher {
         let cfg_path = self.bin_dir.join("cotuner-stress.cfg");
         if let Err(e) = std::fs::write(&cfg_path, cfg) {
             return YcResult { passed: 0, error: Some(crate::tr!("y-cruncher: запись конфига: {e}", "y-cruncher: writing config: {e}")), aborted: false };
+        }
+        let root = self.bin_dir.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| self.bin_dir.clone());
+        if !sys::heal_files(&self.bin_dir, FILES, || YCruncher::unpack(&root)) {
+            crate::sayl!(
+                "{}✗ Файлы y-cruncher изменены кем-то и не восстанавливаются — не запускаю их с правами администратора.{}",
+                "{}✗ y-cruncher files were modified and cannot be restored: not running them with admin rights.{}",
+                crate::ui::R,
+                crate::ui::X
+            );
+            return YcResult { passed: 0, error: None, aborted: true };
         }
         let child = Command::new(self.bin_dir.join(format!("{name}.exe")))
             .arg("config")

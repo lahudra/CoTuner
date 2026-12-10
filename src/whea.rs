@@ -60,7 +60,7 @@ pub fn query(window_ms: u64) -> Result<Vec<Event>, String> {
     let q = format!(
         "/q:*[System[Provider[@Name='Microsoft-Windows-WHEA-Logger'] and TimeCreated[timediff(@SystemTime) <= {window_ms}]]]"
     );
-    let out = Command::new("wevtutil")
+    let out = Command::new(crate::sys::sys_tool("wevtutil.exe"))
         .args(["qe", "System", &q, "/f:xml", "/c:100"])
         .creation_flags(0x0800_0000)
         .output()

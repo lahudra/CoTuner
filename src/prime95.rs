@@ -15,6 +15,13 @@ use std::time::{Duration, Instant};
 static ARCHIVE: &[u8] = include_bytes!("../third_party/prime95/prime95.7z");
 pub const VERSION: &str = "30.19b20";
 const NO_WINDOW: u32 = 0x0800_0000;
+/// SHA-256 of the official 30.19b20 binaries: checked before every launch.
+const FILES: &[(&str, &str)] = &[
+    ("prime95.exe", "e28a68ac36dda0e29cb86d62032d9ffbe37862e926a5e905cd3b20a02cb48289"),
+    ("libcurl-x64.dll", "ce40ae459704c8c0d7d005c8be8d280d099e59acf881dd453c7032323638bdea"),
+    ("libgmp-gw1.dll", "817a628a2f8fadc696527d8246d3b1bde10aa3fc95fd13ebf0f58d9ff68ffdec"),
+    ("libhwloc-15.dll", "8de3dec1a892d0c4aa5a5985ab2ba7c6346f228d7651e287bedf3936f0936fb1"),
+];
 /// Small FFT sizes (K) that live in L1/L2: maximum boost, minimum voltage, the CO failure zone.
 const SMALL_FFTS: [u32; 11] = [4, 5, 6, 8, 10, 12, 14, 16, 18, 20, 21];
 
@@ -42,7 +49,7 @@ impl Prime95 {
         std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
         let arc = root.join("prime95.7z");
         std::fs::write(&arc, ARCHIVE).map_err(|e| format!("Prime95: {e}"))?;
-        let st = Command::new("tar.exe")
+        let st = Command::new(crate::sys::sys_tool("tar.exe"))
             .arg("-xf")
             .arg(&arc)
             .arg("-C")
@@ -80,6 +87,15 @@ impl Prime95 {
         let _ = std::fs::remove_file(&results);
         if let Err(e) = std::fs::write(self.dir.join("local.txt"), local).and_then(|_| std::fs::write(self.dir.join("prime.txt"), prime)) {
             return P95Result { error: Some(crate::tr!("Prime95: запись конфига: {e}", "Prime95: writing config: {e}")), aborted: false };
+        }
+        if !crate::sys::heal_files(&self.dir, FILES, || Prime95::unpack(&self.dir)) {
+            crate::sayl!(
+                "{}✗ Файлы Prime95 изменены кем-то и не восстанавливаются — не запускаю их с правами администратора.{}",
+                "{}✗ Prime95 files were modified and cannot be restored: not running them with admin rights.{}",
+                crate::ui::R,
+                crate::ui::X
+            );
+            return P95Result { error: None, aborted: true };
         }
         let child = Command::new(self.dir.join("prime95.exe"))
             .arg("-t")

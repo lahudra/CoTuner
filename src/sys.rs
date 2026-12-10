@@ -216,7 +216,7 @@ pub fn pause() {
 /// Logon task that resumes tuning after a crash/reboot.
 pub fn create_resume_task(exe: &Path) -> Result<(), String> {
     let tr = format!("\"{}\" resume --auto --pause", exe.display());
-    let out = Command::new("schtasks")
+    let out = Command::new(sys_tool("schtasks.exe"))
         .args(["/Create", "/F", "/TN", TASK_NAME, "/SC", "ONLOGON", "/RL", "HIGHEST", "/DELAY", "0002:30", "/TR", &tr])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -233,8 +233,54 @@ pub fn create_resume_task(exe: &Path) -> Result<(), String> {
 }
 
 pub fn delete_resume_task() {
-    let _ = Command::new("schtasks")
+    let _ = Command::new(sys_tool("schtasks.exe"))
         .args(["/Delete", "/F", "/TN", TASK_NAME])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
+}
+
+/// Full path of a Windows tool in System32. Never resolve by bare name: Windows would look in
+/// our own folder first (usually Downloads), where anything could have planted a tar.exe.
+pub fn sys_tool(name: &str) -> std::path::PathBuf {
+    let mut buf = [0u16; 260];
+    let n = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), 260) } as usize;
+    let dir = if n > 0 && n < buf.len() { String::from_utf16_lossy(&buf[..n]) } else { r"C:\Windows\System32".to_string() };
+    Path::new(&dir).join(name)
+}
+
+/// True if `dir` holds exactly the expected binaries: every listed file has its SHA-256 and no
+/// other .exe/.dll lies next to them (the tool would load a planted DLL with our admin rights).
+pub fn verify_files(dir: &Path, files: &[(&str, &str)]) -> bool {
+    use sha2::{Digest, Sha256};
+    for (name, hex) in files {
+        let Ok(data) = std::fs::read(dir.join(name)) else { return false };
+        let got: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
+        if got != *hex {
+            return false;
+        }
+    }
+    extra_binaries(dir, files).is_empty()
+}
+
+fn extra_binaries(dir: &Path, files: &[(&str, &str)]) -> Vec<std::path::PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    rd.flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            (n.ends_with(".dll") || n.ends_with(".exe")) && !files.iter().any(|(f, _)| f.eq_ignore_ascii_case(&n))
+        })
+        .map(|e| e.path())
+        .collect()
+}
+
+/// Makes `dir` match `files`: deletes stray binaries and re-unpacks if anything differs.
+pub fn heal_files(dir: &Path, files: &[(&str, &str)], unpack: impl Fn() -> Result<(), String>) -> bool {
+    if verify_files(dir, files) {
+        return true;
+    }
+    crate::ui::log_only(&format!("third-party binaries in {} changed, restoring", dir.display()));
+    for f in extra_binaries(dir, files) {
+        let _ = std::fs::remove_file(f);
+    }
+    unpack().is_ok() && verify_files(dir, files)
 }
