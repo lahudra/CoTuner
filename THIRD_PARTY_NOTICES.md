@@ -8,6 +8,13 @@ By namazso and contributors, https://github.com/namazso/PawnIO.Modules
 License: GNU LGPL 2.1, full text in `modules/COPYING`. The PawnIO driver itself is not
 bundled; users install it separately (`winget install namazso.PawnIO`).
 
+## PawnIO installer 2.2.0 (`third_party/pawnio/PawnIO_setup.exe`)
+By namazso, https://github.com/namazso/PawnIO (official release from
+https://github.com/namazso/PawnIO.Setup), Authenticode-signed by its author, unmodified.
+The PawnIO driver is licensed under the GNU GPL 2.0 or later; its complete source code is
+available at https://github.com/namazso/PawnIO. CoTuner only runs the installer
+(`-install -silent`) when the driver is missing and the user agrees.
+
 ## y-cruncher v0.8.7.9547b (`third_party/y-cruncher/y-cruncher.7z`)
 By Alexander J. Yee, http://www.numberworld.org/y-cruncher/
 Bundled: the Zen 4 (22-ZN4), Zen 5 (24-ZN5) and AVX2 (19-ZN2) builds with their runtime

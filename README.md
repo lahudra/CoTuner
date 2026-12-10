@@ -36,7 +36,7 @@ Tools like CoreCycler test the values *you* choose, one core at a time, under lo
 
 - **AMD Ryzen 7000 desktop (Zen 4, Raphael).** Tested on a Ryzen 5 7500F (single CCD). Other CPUs are refused: the SMU commands are verified for this family only. Reports from other Ryzen 7000 models are very welcome.
 - **Windows 10/11, run as administrator** (it asks via UAC).
-- **The PawnIO driver**: `winget install namazso.PawnIO`. The RyzenSMU and AMDFamily17 modules are embedded in the exe.
+- **The PawnIO driver.** If it is missing, CoTuner offers to install it with the official signed installer it carries inside (PawnIO 2.2.0 by namazso). The RyzenSMU and AMDFamily17 modules are embedded too.
 - **In BIOS:** Precision Boost Overdrive = Advanced (or Enabled), Curve Optimizer = 0 / Disabled. CoTuner refuses to start if non-zero CO values are already active.
 
 ## Quick start
@@ -108,6 +108,7 @@ Rust 1.100 or newer, Windows (MSVC toolchain).
 
 CoTuner runs as administrator, so it is careful about what it starts:
 - Windows tools (`tar`, `schtasks`, `wevtutil`, `powercfg`) are always started from System32 by full path, never looked up next to the exe (where a planted `tar.exe` in your Downloads folder would otherwise win).
+- The PawnIO library is loaded from the real Program Files folder (asked from the shell, not taken from the `%ProgramFiles%` variable), and the bundled PawnIO installer is SHA-256-checked before it runs.
 - The bundled Prime95 and y-cruncher are checked against their official SHA-256 hashes before every launch; stray DLLs next to them are removed and modified files are restored from the copy inside the exe.
 - While a tuning run is in progress, a logon task (`CoTuner Resume`) starts `cotuner.exe` with admin rights after a crash. It is removed when the run finishes or on `cotuner reset`. Keep the exe in a folder only you write to while tuning.
 

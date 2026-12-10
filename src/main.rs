@@ -360,6 +360,17 @@ fn make_ctx(sim: bool, dir: PathBuf) -> Result<Ctx, String> {
                 smu::codename(&ci)
             ));
         }
+        if !pawnio::installed() {
+            sayl!(
+                "\n{Y}Нужен драйвер PawnIO{X} — через него CoTuner общается с процессором (открытый, подписан автором namazso).",
+                "\n{Y}The PawnIO driver is required{X}: CoTuner talks to the CPU through it (open source, signed by its author namazso)."
+            );
+            if !ask_yes(ui::l("Установить его сейчас? [Enter — да, n — нет]: ", "Install it now? [Enter yes, n no]: ")) {
+                return Err(tr!("без драйвера PawnIO работать не могу", "cannot work without the PawnIO driver"));
+            }
+            pawnio::install(&dir)?;
+            sayl!("{G}✓ PawnIO установлен.{X}", "{G}✓ PawnIO installed.{X}");
+        }
         let s = smu::Smu::open()?;
         let topo = topo::build(Some(&s))?;
         (Hw::Real(s), topo)

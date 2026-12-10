@@ -284,3 +284,26 @@ pub fn heal_files(dir: &Path, files: &[(&str, &str)], unpack: impl Fn() -> Resul
     }
     unpack().is_ok() && verify_files(dir, files)
 }
+
+/// "C:\Program Files" from the shell itself, not from %ProgramFiles% (an environment variable
+/// can be overridden by any user process and would let it pick the DLL we load as admin).
+pub fn program_files() -> std::path::PathBuf {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath};
+    unsafe {
+        let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
+        if SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, std::ptr::null_mut(), &mut p) == 0 && !p.is_null() {
+            let mut n = 0;
+            while *p.add(n) != 0 {
+                n += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+            CoTaskMemFree(p as *const c_void);
+            return std::path::PathBuf::from(s);
+        }
+        if !p.is_null() {
+            CoTaskMemFree(p as *const c_void);
+        }
+    }
+    std::path::PathBuf::from(r"C:\Program Files")
+}

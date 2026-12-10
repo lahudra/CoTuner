@@ -25,15 +25,53 @@ struct Lib {
 
 static LIB: OnceLock<Result<Lib, String>> = OnceLock::new();
 
+/// Official PawnIO 2.2.0 installer by namazso (signed), shipped so users need no extra step.
+static SETUP: &[u8] = include_bytes!("../third_party/pawnio/PawnIO_setup.exe");
+const SETUP_SHA256: &str = "1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032";
+
+fn lib_path() -> std::path::PathBuf {
+    crate::sys::program_files().join("PawnIO").join("PawnIOLib.dll")
+}
+
+pub fn installed() -> bool {
+    lib_path().exists()
+}
+
+/// Runs the embedded official installer silently (`-install -silent`) and waits for it.
+pub fn install(dir: &std::path::Path) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::os::windows::process::CommandExt;
+    let exe = dir.join("PawnIO_setup.exe");
+    std::fs::write(&exe, SETUP).map_err(|e| format!("PawnIO setup: {e}"))?;
+    let ok = std::fs::read(&exe)
+        .map(|d| Sha256::digest(&d).iter().map(|b| format!("{b:02x}")).collect::<String>() == SETUP_SHA256)
+        .unwrap_or(false);
+    if !ok {
+        let _ = std::fs::remove_file(&exe);
+        return Err(crate::tr!("установщик PawnIO повреждён", "the PawnIO installer is corrupted"));
+    }
+    let st = std::process::Command::new(&exe)
+        .args(["-install", "-silent"])
+        .creation_flags(0x0800_0000)
+        .status()
+        .map_err(|e| format!("PawnIO setup: {e}"));
+    let _ = std::fs::remove_file(&exe);
+    st?;
+    if installed() {
+        Ok(())
+    } else {
+        Err(crate::tr!("установщик PawnIO не справился", "the PawnIO installer did not succeed"))
+    }
+}
+
 fn lib() -> Result<&'static Lib, String> {
     LIB.get_or_init(|| unsafe {
-        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into());
-        let path = format!("{pf}\\PawnIO\\PawnIOLib.dll");
+        let path = lib_path().display().to_string();
         let h = LoadLibraryW(wide(&path).as_ptr());
         if h.is_null() {
             return Err(crate::tr!(
-                "PawnIO не найден ({path}). Установи драйвер: winget install namazso.PawnIO",
-                "PawnIO not found ({path}). Install the driver: winget install namazso.PawnIO"
+                "PawnIO не найден ({path}). Перезапусти CoTuner — он предложит установить драйвер.",
+                "PawnIO not found ({path}). Restart CoTuner: it will offer to install the driver."
             ));
         }
         let sym = |name: &[u8]| GetProcAddress(h, name.as_ptr());
