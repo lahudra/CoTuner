@@ -186,3 +186,29 @@ impl Drop for PciLock {
         unsafe { ReleaseMutex(self.0) };
     }
 }
+
+/// The system-wide SMBus mutex (HWiNFO, ZenTimings, OpenRGB use the same name).
+pub struct SmbusLock(HANDLE);
+
+pub fn smbus_lock() -> Result<SmbusLock, String> {
+    static M: OnceLock<usize> = OnceLock::new();
+    let h = *M.get_or_init(|| unsafe {
+        CreateMutexW(std::ptr::null(), 0, wide("Global\\Access_SMBUS.HTP.Method").as_ptr()) as usize
+    });
+    if h == 0 {
+        return Err("cannot open mutex Global\\Access_SMBUS.HTP.Method".into());
+    }
+    let r = unsafe { WaitForSingleObject(h as HANDLE, 3000) };
+    if r == WAIT_OBJECT_0 || r == WAIT_ABANDONED {
+        Ok(SmbusLock(h as HANDLE))
+    } else {
+        Err(crate::tr!("шина SMBus занята другой программой дольше 3 с", "SMBus held by another program for over 3 s"))
+    }
+}
+
+impl Drop for SmbusLock {
+    fn drop(&mut self) {
+        unsafe { ReleaseMutex(self.0) };
+    }
+}
+

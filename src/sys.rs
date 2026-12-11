@@ -5,6 +5,7 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE, SYSTEMTIME};
@@ -123,10 +124,21 @@ fn quote_arg(a: &str) -> String {
     }
 }
 
+static HOST_ARGS: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Arguments that put a host program (FerroTune) into CoTuner mode, e.g. `["--cotuner"]`.
+pub fn set_host_args(a: Vec<String>) {
+    let _ = HOST_ARGS.set(a);
+}
+
+fn host_args() -> &'static [String] {
+    HOST_ARGS.get().map(|v| v.as_slice()).unwrap_or(&[])
+}
+
 /// Start this exe again with a UAC prompt. Returns true if the elevated copy launched.
 pub fn relaunch_elevated(args: &[String]) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
-    let params: Vec<String> = args.iter().map(|a| quote_arg(a)).collect();
+    let params: Vec<String> = host_args().iter().chain(args).map(|a| quote_arg(a)).collect();
     let exe_w = wide(&exe.to_string_lossy());
     let verb = wide("runas");
     let params_w = wide(&params.join(" "));
@@ -215,7 +227,8 @@ pub fn pause() {
 
 /// Logon task that resumes tuning after a crash/reboot.
 pub fn create_resume_task(exe: &Path) -> Result<(), String> {
-    let tr = format!("\"{}\" resume --auto --pause", exe.display());
+    let host: String = host_args().iter().map(|a| format!("{} ", quote_arg(a))).collect();
+    let tr = format!("\"{}\" {host}resume --auto --pause", exe.display());
     let out = Command::new(sys_tool("schtasks.exe"))
         .args(["/Create", "/F", "/TN", TASK_NAME, "/SC", "ONLOGON", "/RL", "HIGHEST", "/DELAY", "0002:30", "/TR", &tr])
         .creation_flags(CREATE_NO_WINDOW)

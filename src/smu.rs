@@ -10,8 +10,8 @@ use std::arch::x86_64::__cpuid;
 
 use crate::pawnio::{pci_lock, Module};
 
-static RYZEN_SMU_BIN: &[u8] = include_bytes!("../modules/RyzenSMU.bin");
-static AMD_F17_BIN: &[u8] = include_bytes!("../modules/AMDFamily17.bin");
+pub(crate) static RYZEN_SMU_BIN: &[u8] = include_bytes!("../modules/RyzenSMU.bin");
+pub(crate) static AMD_F17_BIN: &[u8] = include_bytes!("../modules/AMDFamily17.bin");
 
 const CMD_SET_CO: u64 = 0x06;
 const CMD_GET_CO: u64 = 0xD5;

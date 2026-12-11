@@ -3,9 +3,9 @@
 CoTuner's own source code is MIT-licensed (see `LICENSE`). The components below are
 bundled unmodified and remain under their authors' terms.
 
-## PawnIO modules (`modules/RyzenSMU.bin`, `modules/AMDFamily17.bin`)
+## PawnIO modules (`modules/RyzenSMU.bin`, `modules/AMDFamily17.bin`, `modules/SmbusPIIX4.bin`)
 By namazso and contributors, https://github.com/namazso/PawnIO.Modules
-License: GNU LGPL 2.1, full text in `modules/COPYING`. The PawnIO driver itself is not
+License: GNU LGPL 2.1, full text in `modules/COPYING`. SmbusPIIX4.bin is from the official release 0.2.12, unmodified. The PawnIO driver itself is not
 bundled; users install it separately (`winget install namazso.PawnIO`).
 
 ## PawnIO installer 2.2.0 (`third_party/pawnio/PawnIO_setup.exe`)
