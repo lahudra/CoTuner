@@ -181,6 +181,7 @@ impl YCruncher {
                 let low = l.to_ascii_lowercase();
                 if l.ends_with("Passed") || l.contains(": Passed") {
                     if l != last_line {
+                        ui::log_only(l);
                         res.passed += 1;
                     }
                 } else if (low.contains("error") || low.contains("fail")) && !low.contains("stop on error") {

@@ -30,15 +30,25 @@ fn sample(ctx: &Ctx, c: usize, secs: f64) -> Res<Option<Sample>> {
     if warm.fail.is_some() {
         return Ok(None);
     }
-    let t = ctx.temp();
-    let out = run_core(ctx, c, &scalar(ctx, c, secs), 0.0)?;
+    let mut t = ctx.temp();
+    let mut out = run_core(ctx, c, &scalar(ctx, c, secs), 0.0)?;
+    if out.fail.is_none() && (out.vid.is_none() || out.clocks.is_none()) {
+        t = ctx.temp();
+        out = run_core(ctx, c, &scalar(ctx, c, secs), 0.0)?;
+    }
+    if out.fail.is_some() {
+        return Ok(None);
+    }
     let (Some(t), Some(end), Some(clocks), Some(rate), Some(vid)) =
         (t, ctx.temp(), out.clocks, out.perf, out.vid)
     else {
+        sayl!(
+            "  Ядро {c} · нет устойчивых показаний VID, T0 или температуры",
+            "  Core {c} · missing stable VID, T0 or temperature"
+        );
         return Ok(None);
     };
-    if out.fail.is_some()
-        || clocks.large_gap()
+    if clocks.large_gap()
         || !rate.is_finite()
         || rate <= 0.0
         || t <= 0.0
@@ -57,8 +67,7 @@ fn sample(ctx: &Ctx, c: usize, secs: f64) -> Res<Option<Sample>> {
     }))
 }
 
-// Lower requested voltage corresponds to a larger CurCpuVid code. Use CPPC
-// first, then measured boost and VID within the same CCD.
+// Never rank cores by raw VID encoding.
 fn reference(
     rows: &[Sample],
     cores: &[CoreTune],
@@ -71,13 +80,18 @@ fn reference(
             rank(a)
                 .cmp(&rank(b))
                 .then_with(|| rows[a].clocks.core.total_cmp(&rows[b].clocks.core))
-                .then_with(|| rows[a].vid.cmp(&rows[b].vid))
+                .then_with(|| {
+                    rows[a]
+                        .clocks
+                        .effective
+                        .total_cmp(&rows[b].clocks.effective)
+                })
                 .then_with(|| b.cmp(&a))
         })
 }
 
 fn next(row: Sample, target: Sample, current: i32, limit: i32, floor: i32) -> Option<i32> {
-    if !row.comparable(target) || target.vid.saturating_sub(row.vid) < 2 {
+    if !row.comparable(target) || target.vid.abs_diff(row.vid) < 2 {
         return None;
     }
     let trial = current.checked_sub(1)?;
@@ -89,8 +103,12 @@ fn improved(now: Sample, old: Sample, target: Sample, original_target: Sample) -
         && target.holds(original_target)
         && now.comparable(target)
         && target.vid.abs_diff(original_target.vid) <= 1
-        && now.vid > old.vid
-        && now.vid <= target.vid
+        // Require actual movement toward the reference without crossing it.
+        && if old.vid < original_target.vid {
+            old.vid < now.vid && now.vid <= target.vid.min(original_target.vid)
+        } else {
+            old.vid > now.vid && now.vid >= target.vid.max(original_target.vid)
+        }
         && target.vid.abs_diff(now.vid) < original_target.vid.abs_diff(old.vid)
 }
 
@@ -184,6 +202,12 @@ fn refine(ctx: &Ctx, st: &State, profile: &mut [i32]) -> Res<Option<Vec<Clocks>>
         if profile[c] != original[c] && !improved(final_rows[c], base[c], final_rows[r], base[r]) {
             return Ok(None);
         }
+    }
+    if shared_check(ctx, st, &ctx.topo.test_order(), false)?
+        .fail
+        .is_some()
+    {
+        return Ok(None);
     }
     let mut plan = idle_recipe(ctx, d.idle);
     plan.extend(validate_recipe(ctx, d.validate));
@@ -281,7 +305,7 @@ mod tests {
         ];
         let rows = [row(40), row(42), row(43)];
         assert_eq!(reference(&rows, &cores, 0, |i| [230, 210, 255][i]), Some(0));
-        assert_eq!(reference(&rows, &cores, 0, |_| 210), Some(1));
+        assert_eq!(reference(&rows, &cores, 0, |_| 210), Some(0));
         assert_eq!(reference(&rows, &cores, 1, |_| 210), Some(2));
     }
 
@@ -291,7 +315,10 @@ mod tests {
         assert_eq!(next(row(40), row(43), -11, -12, -30), None);
         assert_eq!(next(row(40), row(43), -10, -12, -10), None);
         assert_eq!(next(row(42), row(43), -10, -12, -30), None);
-        assert_eq!(next(row(46), row(43), -10, -12, -30), None);
+        assert_eq!(next(row(46), row(43), -10, -12, -30), Some(-11));
+        assert!(improved(row(45), row(46), row(43), row(43)));
+        assert!(!improved(row(47), row(46), row(43), row(43)));
+        assert!(!improved(row(42), row(46), row(43), row(43)));
     }
 
     #[test]

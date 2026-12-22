@@ -79,6 +79,7 @@ fn parse(raw: &[String]) -> Result<Args, String> {
             }
             "--minutes" => {
                 let v: f64 = it.next().and_then(|v| v.parse().ok()).ok_or_else(|| tr!("--minutes: минут на ядро", "--minutes: minutes per core"))?;
+                if !v.is_finite() { return Err("--minutes: invalid duration".into()); }
                 a.minutes = v.clamp(0.25, 600.0);
             }
             "--test" => {
@@ -241,7 +242,7 @@ fn run(a: &Args, raw: &[String]) -> Result<(), String> {
     }));
     ui::log_only(&format!("--- start: {}", raw.join(" ")));
     sys::set_stop_file(dir.join("STOP"));
-    if !a.sim {
+    if !a.sim && a.cmd != "stress" {
         probe::restore_cap_if_left(&dir);
     }
     sys::install_ctrl_handler();

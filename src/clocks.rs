@@ -1,4 +1,4 @@
-//! Raphael T0 clocks. Only sample while the pinned scalar workload is running.
+//! Raphael T0 clocks. Sample scalar, y-cruncher and all-core FMA workloads separately.
 use crate::{smu::Smu, sys};
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
@@ -141,6 +141,19 @@ mod tests {
         assert!((k.effective - 5100.0).abs() < 0.01);
         assert_eq!(k.peak, 5250.0);
         assert!(k.large_gap());
+    }
+
+    #[test]
+    fn tracks_non_default_boost_and_fractional_effective_clock() {
+        let mut meter = Meter::default();
+        let start = Instant::now();
+        for i in 0..=10 {
+            meter.record(start + std::time::Duration::from_millis(i*100),
+                8 << 8 | 196, i*370_000_000, i*489_975_000);
+        }
+        let clocks = meter.finish_window(1.0).unwrap();
+        assert_eq!(clocks.core, 4900.0);
+        assert!((clocks.effective - 4899.75).abs() < 0.001);
     }
 
     #[test]

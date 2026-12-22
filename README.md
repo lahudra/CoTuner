@@ -47,6 +47,7 @@ cotuner tune             full auto-tuning (--quick | --thorough, optional --floo
 cotuner resume           continue after a crash or stop
 cotuner status           progress / report
 cotuner verify           after entering values in BIOS: did they land right + stability check
+cotuner stress --test yc --minutes 0.25    5 seconds of scalar clock sampling plus 15 seconds of y-cruncher per core, current CO unchanged
 cotuner stress           CoreCycler-style: core by core, Prime95 + y-cruncher (--minutes 10 --test all|p95|yc)
 cotuner sweep            speed and temperature at several all-core CO values (--values 0,-15,-23)
 cotuner bench            speed measurement, CO unchanged
@@ -62,9 +63,9 @@ Each core starts at zero. By default the search uses the full range supported by
 
 Start a fresh run with `cotuner tune --align` or enable Voltage Alignment in FerroTune. This is off by default. The estimate excludes this step. It follows the [RyzenPboStudio approach](https://github.com/lengmo23/RyzenPboStudio/blob/7f41a5aacb097cac12edf4bff9ac69ebd4045078/RyzenPboStudio/VoltageAlign.cs) with stricter limits.
 
-After validation, CoTuner selects a reference per CCD using the available core ranking, then boost and VID. It compares relative CurCpuVid codes from MSRC001_0293 under the same pinned scalar load, within 25 MHz Core Clock, 1% effective clock and 3 °C Tctl. These codes are not measured supply voltages. Missing or noisy data can leave the profile unchanged.
+After validation, CoTuner selects a reference per CCD using the available core ranking, then boost and effective clock. It compares relative CurCpuVid codes from MSRC001_0293 under the same pinned scalar load, within 25 MHz Core Clock, 1% effective clock and 3 °C Tctl. These codes are not measured supply voltages. Missing or noisy data can leave the profile unchanged.
 
-Only higher requests are lowered. At most three single steps per core may use the margin, leaving at least one step above its confirmed limit. A margin of 0 or 1 normally leaves no room. The reference and cores that already failed validation stay unchanged. Changed cores repeat confirmation. All cores repeat speed, clock, idle and stress checks. A failed candidate is discarded. The report lists the previous validated CO values for manual rollback. Resume uses the saved choice. An interrupted trial is discarded and the original profile is rechecked after a crash.
+A more negative CO step is kept only if the measured VID code moves closer to the reference without crossing it. This avoids assuming a voltage conversion from raw codes. At most three single steps per core may use the margin, leaving at least one step above its confirmed limit. A margin of 0 or 1 normally leaves no room. The reference and cores that already failed validation stay unchanged. Changed cores repeat confirmation. All cores repeat speed, clock, idle and stress checks. A failed candidate is discarded. The report lists the previous validated CO values for manual rollback. Resume uses the saved choice. An interrupted trial is discarded and the original profile is rechecked after a crash.
 
 ## Core preference
 
@@ -79,7 +80,9 @@ The ranking only changes which core is tested first. It never determines an offs
 3. **Screening.** Try −5 and −10 on the active group. Run pinned light and bursty loads on each core, then shared FMA, transitions, cache and idle work. Normal schedules roughly 230 seconds through this stage on six cores before startup overhead, retries and reboots. For unfinished runs from before group testing, choose Start tuning. The old journal is backed up and calibration restarts at CO 0.
 4. **Refinement.** Continue in steps of five with the remaining candidates. A specific failure takes that core out for bisection and the rest retry. A group crash or unattributed failure stops descent for the active group. Inactive cores return to zero. Refine and confirm individually, including Prime95 and y-cruncher at confirmation when available. A failed confirmation moves one step toward zero.
 5. **Validation.** Check every core again with the complete profile applied, then run idle and mixed tests. Back off and repeat if a failure occurs.
-6. **Gain measurement.** Compare the profile and CO 0 with alternating benchmarks.
+6. **Gain measurement.** Compare the profile and CO 0 with alternating benchmarks. A greater than 2% loss on the same workload in both rounds rolls back a trial alignment or withholds the recommendation. Tuning stops if WHEA cannot be read. Short stress runs can identify errors but cannot establish long-term stability.
+
+Core Clock is the sampled clock. T0 Effective reflects cycles over elapsed time. The y-cruncher reading includes workload changes and pauses. Use the steady scalar segment for the boost comparison. Two decimal places show rounding differences, not guaranteed sensor accuracy.
 
 T0 Effective divides accumulated valid APERF deltas by their combined duration. P90 tracks sustained high frequency. Core Clock is estimated from the Raphael hardware P-state at nominal 100 MHz BCLK. The single-thread test compares effective frequency, P90 and the effective/core ratio against the same core at CO 0 (1% tolerance), plus throughput and the gap from Core Clock (2%). All-core FMA compares individual effective/core ratios and aggregate throughput with its own CO 0 baseline (2%). A drop triggers a repeat. Persistent gaps over 2% at stock or inadequate clock coverage after a retry stop the run. At least five intervals covering 80% of the post-warmup window are required. Temperature, scheduling and background work affect the result.
 
