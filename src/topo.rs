@@ -30,6 +30,7 @@ pub struct Core {
 #[derive(Clone, Debug)]
 pub struct Topology {
     pub cores: Vec<Core>,
+    pub preference: Option<crate::preference::Ranking>,
     /// Raw fuse value per CCD (None in simulation).
     pub fuses: Vec<Option<u32>>,
     /// Warning text if the fuse map did not look as expected.
@@ -62,12 +63,12 @@ fn rd_u64(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 
-fn mask_bits(m: u64) -> Vec<usize> {
+pub(crate) fn mask_bits(m: u64) -> Vec<usize> {
     (0..64).filter(|i| m >> i & 1 == 1).collect()
 }
 
 /// Group-0 affinity masks of each physical core, in Windows order.
-fn core_masks() -> Result<Vec<u64>, String> {
+pub(crate) fn core_masks() -> Result<Vec<u64>, String> {
     let b = query(RelationProcessorCore)?;
     let mut out = Vec::new();
     let mut o = 0usize;
@@ -180,10 +181,27 @@ pub fn build(smu: Option<&Smu>) -> Result<Topology, String> {
             cores[ci].slot = slots[k];
         }
     }
-    Ok(Topology { cores, fuses, map_note: note })
+    let first_lps: Vec<_> = cores.iter().map(|core| core.lps[0]).collect();
+    let preference = crate::preference::Ranking::read(smu, &first_lps);
+    Ok(Topology { cores, preference, fuses, map_note: note })
 }
 
 impl Topology {
+    pub fn test_order(&self) -> Vec<usize> {
+        match &self.preference {
+            Some(rank) => rank.order(),
+            None => (0..self.cores.len()).collect(),
+        }
+    }
+
+    pub fn preference_label(&self) -> String {
+        match &self.preference {
+            Some(rank) => rank.label(),
+            None => crate::tr!("Рейтинг ядер недоступен или одинаков. Проверка по номеру ядра.",
+                "No distinct core ranking available. Testing in core number order."),
+        }
+    }
+
     pub fn core_of_lp(&self, lp: usize) -> Option<usize> {
         self.cores.iter().position(|c| c.lps.contains(&lp))
     }

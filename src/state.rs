@@ -23,10 +23,7 @@ pub struct Dur {
     pub perf: f64,
     pub bench: f64,
     pub gap: f64,
-    /// All-core idle-floor search step lengths.
-    pub idle_coarse: f64,
-    pub idle_fine: f64,
-    pub idle_confirm: f64,
+    pub idle: f64,
 }
 
 impl Preset {
@@ -49,10 +46,10 @@ impl Preset {
     }
     pub fn dur(self) -> Dur {
         match self {
-            Preset::Quick => Dur { coarse: 60.0, fine: 80.0, confirm: 300.0, validate: 960.0, perf: 4.0, bench: 8.0, gap: 0.8, idle_coarse: 120.0, idle_fine: 150.0, idle_confirm: 480.0 },
-            Preset::Normal => Dur { coarse: 120.0, fine: 160.0, confirm: 600.0, validate: 2400.0, perf: 5.0, bench: 12.0, gap: 0.8, idle_coarse: 180.0, idle_fine: 240.0, idle_confirm: 900.0 },
-            Preset::Thorough => Dur { coarse: 240.0, fine: 300.0, confirm: 1800.0, validate: 5760.0, perf: 6.0, bench: 15.0, gap: 0.8, idle_coarse: 300.0, idle_fine: 420.0, idle_confirm: 1800.0 },
-            Preset::Sim => Dur { coarse: 1.6, fine: 1.6, confirm: 3.2, validate: 6.0, perf: 0.6, bench: 0.6, gap: 0.02, idle_coarse: 1.6, idle_fine: 1.6, idle_confirm: 3.2 },
+            Preset::Quick => Dur { coarse: 10.0, fine: 12.0, confirm: 90.0, validate: 960.0, perf: 3.0, bench: 5.0, gap: 0.2, idle: 120.0 },
+            Preset::Normal => Dur { coarse: 18.0, fine: 22.0, confirm: 180.0, validate: 2400.0, perf: 5.0, bench: 7.0, gap: 0.25, idle: 300.0 },
+            Preset::Thorough => Dur { coarse: 35.0, fine: 50.0, confirm: 600.0, validate: 5760.0, perf: 6.0, bench: 15.0, gap: 0.5, idle: 900.0 },
+            Preset::Sim => Dur { coarse: 1.6, fine: 1.6, confirm: 3.2, validate: 6.0, perf: 0.6, bench: 0.6, gap: 0.02, idle: 1.6 },
         }
     }
 }
@@ -80,8 +77,7 @@ impl Phase {
 pub enum Stage {
     Calibrate,
     PboCheck,
-    /// All cores lowered together, mostly idle: finds the shared-rail idle floor.
-    IdleFloor,
+    Screen,
     Search,
     Validate,
     FinalBench,
@@ -93,8 +89,9 @@ pub enum RunKind {
     Calibrate,
     PboCheck,
     CoreTest { core: usize, value: i32, phase: Phase },
-    AllCore { value: i32, phase: Phase },
     Validate { core: Option<usize> },
+    GroupProbe { cores: Vec<usize>, value: i32 },
+    Alignment,
     FinalBench,
 }
 
@@ -127,7 +124,8 @@ pub struct CoreTune {
     /// Confirmed limit (passed the long test).
     pub limit: Option<i32>,
     pub base_perf: Option<f64>,
-    pub best_perf: Option<f64>,
+    pub baseline: Option<crate::clocks::Clocks>,
+    pub validated: Option<crate::clocks::Clocks>,
     pub confirm_fails: u32,
     pub validate_fails: u32,
     pub unstable_at_zero: bool,
@@ -145,7 +143,8 @@ impl CoreTune {
             fail_at: None,
             limit: None,
             base_perf: None,
-            best_perf: None,
+            baseline: None,
+            validated: None,
             confirm_fails: 0,
             validate_fails: 0,
             unstable_at_zero: false,
@@ -169,6 +168,10 @@ pub struct Gains {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct State {
     pub version: u32,
+    #[serde(default)]
+    pub grouped_search: bool,
+    #[serde(default)]
+    pub shared_baseline: Option<(f64,Vec<crate::clocks::Clocks>)>,
     pub preset: Preset,
     pub floor: i32,
     pub margin: i32,
@@ -176,9 +179,15 @@ pub struct State {
     pub sim: bool,
     pub stage: Stage,
     pub cores: Vec<CoreTune>,
+    #[serde(default)]
+    pub preference: Option<crate::preference::Ranking>,
     /// CO values found at the very first start (= BIOS values).
     pub original: Vec<i32>,
     pub profile: Option<Vec<i32>>,
+    #[serde(default)]
+    pub align: bool,
+    #[serde(default)]
+    pub before_alignment: Option<Vec<i32>>,
     pub validate_rounds: u32,
     pub pbo_gain: Option<f64>,
     pub warnings: Vec<String>,
@@ -188,18 +197,14 @@ pub struct State {
     pub rr: usize,
     pub started: u64,
     pub active_secs: f64,
-    /// All-core idle-floor search (same search logic as one core).
-    #[serde(default)]
-    pub all: Option<CoreTune>,
-    /// Value the other cores sit at while one core is searched (= confirmed idle floor).
-    #[serde(default)]
-    pub base: i32,
 }
+
+pub const VERSION: u32 = 2;
 
 impl State {
     pub fn load(path: &Path) -> Option<State> {
         let s = fs::read_to_string(path).ok()?;
-        serde_json::from_str(&s).ok()
+        serde_json::from_str::<State>(&s).ok().filter(|st| st.version == VERSION)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {

@@ -59,7 +59,11 @@ pub fn run(spec: &SegSpec, golden: &Arc<Golden>, seed: u64, mut tick: impl FnMut
         let g = golden.clone();
         let kind = spec.kind;
         handles.push(std::thread::spawn(move || {
-            sys::pin_thread(lp);
+            if sys::pin_thread(lp).is_none() {
+                sh.fail(lp, crate::tr!("не удалось закрепить поток на CPU {lp}", "cannot pin worker to CPU {lp}"));
+                sh.ready.fetch_add(1, SeqCst);
+                return;
+            }
             let st = catch_unwind(AssertUnwindSafe(|| KState::new(kind, seed ^ ((lp as u64) << 40), avx512)));
             let mut st = match st {
                 Ok(s) => s,

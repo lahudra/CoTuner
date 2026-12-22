@@ -157,16 +157,28 @@ pub fn relaunch_elevated(args: &[String]) -> bool {
 }
 
 /// Pin the calling thread to one logical processor (group 0) and wait until it runs there.
-pub fn pin_thread(lp: usize) {
+pub fn pin_thread(lp: usize) -> Option<usize> {
+    if lp >= usize::BITS as usize {
+        return None;
+    }
     unsafe {
-        SetThreadAffinityMask(GetCurrentThread(), 1usize << lp);
+        let old = SetThreadAffinityMask(GetCurrentThread(), 1usize << lp);
+        if old == 0 {
+            return None;
+        }
         for _ in 0..200 {
             if GetCurrentProcessorNumber() as usize == lp {
-                break;
+                return Some(old);
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        restore_affinity(old);
+        None
     }
+}
+
+pub fn restore_affinity(mask: usize) {
+    unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) };
 }
 
 pub fn raise_priority() {

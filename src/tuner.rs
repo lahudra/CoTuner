@@ -1,15 +1,11 @@
 //! The tuning pipeline.
 //!
 //! 1. Calibrate   — stock single-thread speed of every core (CO 0).
-//! 2. PboCheck    — all cores 0 vs -10 under a power-limited load: proves CO is actually active.
-//! 3. Search      — per core, round-robin, others held at 0:
-//!                  coarse steps down from 0 (-10, -20, -25 ... floor) -> binary search between the
-//!                  last pass and the first fail -> long confirmation at the limit (fail => +1, repeat).
-//!                  Also watches single-thread throughput: if a deeper value gets *slower*
-//!                  (clock stretching) it is treated as the limit, because going deeper only loses speed.
-//! 4. Validate    — all cores together at limit + margin, mixed single/all-core/idle-transition
-//!                  loads; a failing core is moved +1 and validation repeats.
-//! 5. FinalBench  — stock vs profile, measured back to back, to show the real gain.
+//! 2. Check PBO response at a shallow offset.
+//! 3. Screen each core separately through -10 with built-in workloads.
+//! 4. Refine each limit and run a full individual confirmation.
+//! 5. Recheck T0, idle transitions and mixed loads with the complete profile.
+//! 6. Compare the validated profile against CO 0.
 //!
 //! Every risky step is journaled to disk first. After a BSOD/reboot the logon task resumes and the
 //! value that was under test is recorded as unstable. SMU changes are volatile, so a reboot always
@@ -22,6 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+mod alignment;
+use crate::clocks::{Clocks, Meter};
 use crate::runner::{self, SegSpec};
 use crate::{say, sayl, tr};
 
@@ -38,16 +36,10 @@ use crate::ui::{self, fmt_secs, B, C, D, G, R, X, Y};
 use crate::work::{splitmix, Golden, Kind};
 use crate::{sys, whea};
 
-const COARSE: [i32; 10] = [-5, -10, -15, -20, -25, -30, -35, -40, -45, -50];
+const COARSE_STEP: i32 = 5;
 /// Single-thread slowdown that counts as clock stretching.
 const STRETCH: f64 = 0.02;
 const MAX_VALIDATE_ROUNDS: u32 = 15;
-/// Per-core descent step below the all-core idle floor.
-const PUSH_STEP: i32 = 3;
-const ALL_CONFIRM_BACKOFF: i32 = 3;
-/// Simulated all-core idle floor (sim mode only).
-const SIM_IDLE_FLOOR: i32 = -12;
-
 pub enum Hw {
     Real(Smu),
     /// Simulation without hardware access: fake limits, injected errors and crashes.
@@ -193,9 +185,11 @@ pub fn validate_recipe(ctx: &Ctx, total: f64) -> Plan {
     let cyc = total / cycles;
     let all = ctx.topo.all_lps();
     let firsts = ctx.topo.first_lps();
+    let order = ctx.topo.test_order();
     let mut plan = Vec::new();
     for _ in 0..cycles as usize {
-        for (c, core) in ctx.topo.cores.iter().enumerate() {
+        for &c in &order {
+            let core = &ctx.topo.cores[c];
             plan.push((SegSpec { kind: Kind::Scalar, lps: vec![core.lps[0]], secs: cyc * 0.30 / n }, Some(c)));
             plan.push((SegSpec { kind: Kind::Bursty, lps: vec![core.lps[0]], secs: cyc * 0.14 / n }, Some(c)));
         }
@@ -245,6 +239,9 @@ pub struct SeqOut {
     pub aborted: bool,
     /// Rate of the first single-thread INT segment.
     pub perf: Option<f64>,
+    pub clocks: Option<Clocks>,
+    pub vid: Option<u8>,
+    shared: Option<(f64, Vec<Clocks>)>,
 }
 
 static WHEA_WARNED: AtomicBool = AtomicBool::new(false);
@@ -265,6 +262,13 @@ pub fn run_seq(
         ui::log_only(&format!("seg {}/{} {} {} lps={:?} {:.1}s", i + 1, plan.len(), label, spec.kind.name(), spec.lps, spec.secs));
         let t0 = Instant::now();
         let seed = splitmix(sys::now_unix() ^ (i as u64).wrapping_mul(0x9E37));
+        let measure = spec.kind == Kind::Scalar && spec.lps.len() == 1 && out.perf.is_none();
+        let mut meter = Meter::default();
+        let warm = (spec.secs * 0.2).min(1.5);
+        let mut meters: Vec<_> = if spec.kind == Kind::Fma256 && spec.lps.len() > 1
+            && spec.lps == ctx.topo.all_lps() && !ctx.is_sim() {
+            ctx.topo.first_lps().into_iter().map(|lp| (lp, Meter::default())).collect()
+        } else { Vec::new() };
         let r = if spec.kind == Kind::Rest {
             let t = Instant::now();
             while t.elapsed().as_secs_f64() < spec.secs && !sys::aborted() {
@@ -306,6 +310,12 @@ pub fn run_seq(
             runner::SegResult { error: y.error.map(|m| (lp, m)), rate: y.passed as f64, aborted: y.aborted }
         } else {
             runner::run(spec, &ctx.golden, seed, |el| {
+            if el >= warm {
+                if let Hw::Real(smu) = &ctx.hw {
+                    if measure { meter.read(smu, spec.lps[0]); }
+                    for (lp,m) in &mut meters { m.read(smu,*lp); }
+                }
+            }
             ui::progress(&tr!(
                 "  {D}{label} │ {:<8} {}T │ {:>3.0}% из {}{X}", "  {D}{label} │ {:<8} {}T │ {:>3.0}% of {}{X}",
                 spec.kind.name(),
@@ -331,8 +341,21 @@ pub fn run_seq(
             out.fail = Some((ctx.topo.core_of_lp(lp).or(*core), format!("{} — {msg}", spec.kind.name())));
             return Ok(out);
         }
-        if out.perf.is_none() && spec.kind == Kind::Scalar && spec.lps.len() == 1 {
+        if !meters.is_empty() {
+            let clocks: Option<Vec<_>> = meters.into_iter().map(|(_,m)| m.finish_window(spec.secs-warm)).collect();
+            if let Some(rows) = clocks {
+                let mhz = rows.iter().map(|k| format!("{:.0}/{:.0}", k.core, k.effective)).collect::<Vec<_>>().join("  ");
+                say!("  FMA Core/T0 MHz · {mhz} · {:.1} u/s",r.rate);
+                out.shared = Some((r.rate,rows));
+            }
+        }
+        if measure {
             out.perf = Some(r.rate);
+            out.vid = meter.vid();
+            out.clocks = meter.finish_window(spec.secs-warm);
+            if let Some(k) = out.clocks {
+                sayl!("  Core {:.0} · T0 Effective {:.0} · P90 {:.0} МГц", "  Core {:.0} · T0 Effective {:.0} · P90 {:.0} MHz", k.core, k.effective, k.peak);
+            }
         }
         let window = t0.elapsed().as_millis() as u64 + 3000;
         match whea::query(window) {
@@ -411,10 +434,8 @@ fn journal(st: &mut State, path: &Path, kind: RunKind) -> Result<(), String> {
 
 pub fn next_test(ct: &CoreTune, floor: i32) -> (Phase, i32) {
     match ct.phase {
-        Phase::Coarse => match COARSE.iter().map(|&v| v.max(floor)).find(|&v| v < ct.last_pass) {
-            Some(v) => (Phase::Coarse, v),
-            None => (Phase::Confirm, ct.last_pass),
-        },
+        Phase::Coarse if ct.last_pass > floor => (Phase::Coarse, (ct.last_pass - COARSE_STEP).max(floor)),
+        Phase::Coarse => (Phase::Confirm, ct.last_pass),
         Phase::Fine => {
             let lo = ct.fail_at.unwrap_or(floor - 1);
             let hi = ct.last_pass;
@@ -424,23 +445,6 @@ pub fn next_test(ct: &CoreTune, floor: i32) -> (Phase, i32) {
                 (Phase::Fine, lo + (hi - lo) / 2)
             }
         }
-        Phase::Confirm | Phase::Done => (Phase::Confirm, ct.last_pass),
-    }
-}
-
-/// Per-core descent from the idle floor: steps of PUSH_STEP, then bisect after the first failure.
-/// Confirm means "done": the long confirmation is the all-core validation that follows.
-pub fn next_push(ct: &CoreTune, floor: i32) -> (Phase, i32) {
-    match ct.phase {
-        Phase::Coarse => {
-            let v = (ct.last_pass - PUSH_STEP).max(floor);
-            if v < ct.last_pass {
-                (Phase::Coarse, v)
-            } else {
-                (Phase::Confirm, ct.last_pass)
-            }
-        }
-        Phase::Fine => next_test(ct, floor),
         Phase::Confirm | Phase::Done => (Phase::Confirm, ct.last_pass),
     }
 }
@@ -488,12 +492,12 @@ pub fn apply_outcome(ct: &mut CoreTune, floor: i32, phase: Phase, v: i32, ok: bo
 fn bump(st: &mut State, core: Option<usize>, why: &str) {
     let Some(p) = st.profile.as_mut() else { return };
     match core {
-        Some(c) => {
+        Some(c) if p[c] < 0 => {
             p[c] = (p[c] + 1).min(0);
             st.cores[c].validate_fails += 1;
             sayl!("  {R}✗ ядро {c}: {why}{X} → CO ядра {c} теперь {:+}", "  {R}✗ core {c}: {why}{X} → CO of core {c} is now {:+}", p[c]);
         }
-        None => {
+        _ => {
             for x in p.iter_mut() {
                 *x = (*x + 1).min(0);
             }
@@ -524,21 +528,29 @@ fn resolve_journal(st: &mut State, path: &Path) -> Res<()> {
             )));
         }
         RunKind::PboCheck => {
-            st.warnings.push(tr!("Проверка PBO (все ядра -10) упала: какое-то ядро слабое, поиск это учтёт.", "The PBO check (all cores -10) crashed: some core is weak, the search will account for it."));
-            st.stage = Stage::IdleFloor;
-        }
-        RunKind::AllCore { value, phase } => {
-            sayl!("  → все ядра, CO {value:+}: записываю как нестабильное", "  → all cores, CO {value:+}: recorded as unstable");
-            let floor = st.floor;
-            if let Some(a) = st.all.as_mut() {
-                all_outcome(a, floor, phase, value, false, tr!("краш ({how})", "crash ({how})"));
-            }
+            st.warnings.push(tr!("Проверка PBO (все ядра с пробным CO) упала: какое-то ядро слабое, поиск это учтёт.", "The PBO check (all cores with trial CO) crashed: some core is weak, the search will account for it."));
+            st.stage = Stage::Screen;
         }
         RunKind::CoreTest { core, value, phase } => {
             sayl!("  → ядро {core}, CO {value:+}: записываю как нестабильное", "  → core {core}, CO {value:+}: recorded as unstable");
             apply_outcome(&mut st.cores[core], st.floor, phase, value, false, tr!("краш ({how})", "crash ({how})"), None);
         }
         RunKind::Validate { core } => bump(st, core, &tr!("краш при общей проверке ({how})", "crash during the all-core check ({how})")),
+        RunKind::GroupProbe { cores, value } => {
+            if cores.iter().any(|&c| c >= st.cores.len() || next_test(&st.cores[c], st.floor) != (Phase::Coarse,value)) {
+                return Err(Stop::Fatal("Invalid group probe journal".into()));
+            }
+            for c in cores {
+                apply_outcome(&mut st.cores[c], st.floor, Phase::Coarse, value, false,
+                    tr!("сбой групповой пробы ({how})", "group probe interrupted ({how})"), None);
+            }
+        }
+        RunKind::Alignment => {
+            st.align = false;
+            st.stage = Stage::Validate;
+            st.warnings.push(tr!("Voltage Alignment прерван, повторная проверка исходного профиля", "Voltage Alignment interrupted, rechecking prior profile"));
+        }
+        RunKind::FinalBench if alignment::rollback(st) => st.stage = Stage::Validate,
         RunKind::FinalBench => {
             bump(st, None, &tr!("краш при финальном замере ({how})", "crash during the final measurement ({how})"));
             st.stage = Stage::Validate;
@@ -552,41 +564,95 @@ fn resolve_journal(st: &mut State, path: &Path) -> Res<()> {
     Ok(())
 }
 
+fn scalar(ctx: &Ctx, c: usize, secs: f64) -> Plan {
+    vec![(SegSpec { kind: Kind::Scalar, lps: vec![ctx.topo.cores[c].lps[0]], secs }, Some(c))]
+}
+
+fn run_core(ctx: &Ctx, c: usize, plan: &Plan, gap: f64) -> Res<SeqOut> {
+    let out = run_seq(ctx, &tr!("ядро {c}", "core {c}"), plan, gap, &mut |_| Ok(()), &|_| None)?;
+    if out.aborted {
+        return Err(Stop::Abort);
+    }
+    if let Some((Some(other), ref msg)) = out.fail {
+        if other != c {
+            return Err(Stop::Fatal(tr!("Ошибка другого ядра {other}: {msg}", "Error on another core {other}: {msg}")));
+        }
+    }
+    Ok(out)
+}
+
+// Recheck under the same pinned load. Never let a faster sample hide a computation error.
+fn check_speed(ctx: &Ctx, ct: &CoreTune, secs: f64, mut out: SeqOut) -> Res<SeqOut> {
+    let c = ct.idx;
+    for attempt in 0..2 {
+        if out.fail.is_some() || ctx.is_sim() {
+            break;
+        }
+        let missing = ct.baseline.is_none() || out.clocks.is_none();
+        let slowdown = out.perf.unwrap_or_default() < ct.base_perf.unwrap_or_default() * (1.0 - STRETCH);
+        let clock_drop = out.clocks.is_some_and(|now| {
+            now.large_gap() || ct.baseline.is_some_and(|base| now.regressed(base))
+        });
+        if !missing && !slowdown && !clock_drop {
+            break;
+        }
+        if attempt == 0 {
+            sayl!("  {Y}Перепроверяю скорость и T0 ядра {c}{X}", "  {Y}Rechecking speed and T0 of core {c}{X}");
+            out = run_core(ctx, c, &scalar(ctx, c, secs), 0.0)?;
+        } else if missing {
+            return Err(Stop::Fatal(tr!("Пропали показания частоты ядра {c}", "Lost clock readings on core {c}")));
+        } else {
+            out.fail = Some((Some(c), tr!("повторная просадка скорости или T0 (возможен clock stretching)", "repeated speed or T0 drop (possible clock stretching)")));
+        }
+    }
+    Ok(out)
+}
+
 fn calibrate(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
+    let started = Instant::now();
     let d = st.preset.dur();
-    sayl!("{B}Этап 1/6 — калибровка:{X} скорость каждого ядра на стоке (CO 0)", "{B}Stage 1/6, calibration:{X} each core's speed at stock (CO 0)");
+    sayl!("{B}Этап 1/6 — калибровка при CO 0{X}", "{B}Stage 1/6, CO 0 calibration{X}");
     ctx.set_all(&vec![0; ctx.n()])?;
     journal(st, path, RunKind::Calibrate)?;
     for c in 0..ctx.n() {
-        let lp = ctx.topo.cores[c].lps[0];
-        match bench(ctx, Kind::Scalar, vec![lp], d.perf + 1.0, &tr!("ядро {c}", "core {c}"))? {
-            Ok(rate) => {
-                st.cores[c].base_perf = Some(rate);
-                sayl!("  ядро {c}: {rate:.1} ед/с", "  core {c}: {rate:.1} u/s");
-            }
-            Err((_, m)) => {
-                st.running = None;
-                st.save(path)?;
-                return Err(Stop::Fatal(tr!(
-                    "ошибка уже на стоке (CO 0), ядро {c}: {m}. Система нестабильна без андервольта — сначала разберись с RAM/BIOS.", "error already at stock (CO 0), core {c}: {m}. The system is unstable without any undervolt: sort out RAM/BIOS first."
-                )));
-            }
+        let stock = scalar(ctx, c, d.perf + 1.0);
+        let mut out = run_core(ctx, c, &stock, 0.0)?;
+        if !ctx.is_sim() && out.fail.is_none() && out.clocks.is_none_or(|k| k.large_gap()) {
+            out = run_core(ctx, c, &stock, 0.0)?;
+        }
+        if let Some((_, m)) = out.fail {
+            return Err(Stop::Fatal(tr!("Ошибка при CO 0 на ядре {c}: {m}", "CO 0 failure on core {c}: {m}")));
+        }
+        if !ctx.is_sim() && out.perf.unwrap_or_default() <= 0.0 {
+            return Err(Stop::Fatal(tr!("Нет замера скорости ядра {c}", "Missing throughput on core {c}")));
+        }
+        if out.clocks.is_some_and(|k| k.large_gap()) {
+            return Err(Stop::Fatal(tr!("Ядро {c}: T0 ниже Core Clock более чем на 2% уже при CO 0. Проверь фоновые задачи, температуру и буст.",
+                "Core {c}: T0 is over 2% below Core Clock at CO 0. Check background load, temperature and boost.")));
+        }
+        st.cores[c].base_perf = out.perf;
+        st.cores[c].baseline = out.clocks;
+        if !ctx.is_sim() && out.clocks.is_none() {
+            return Err(Stop::Fatal(tr!("Нет надёжного замера T0 ядра {c} при CO 0", "No reliable stock T0 reading on core {c}")));
         }
     }
     if !ctx.is_sim() {
+        let stock = shared_check(ctx,st,&(0..ctx.n()).collect::<Vec<_>>(),true)?;
+        if let Some((_,why)) = stock.fail { return Err(Stop::Fatal(format!("CO 0 · {why}"))); }
+        st.shared_baseline = stock.shared;
         map_probe(ctx, st, path)?;
     }
     st.running = None;
+    st.active_secs += started.elapsed().as_secs_f64();
     st.stage = Stage::PboCheck;
     st.save(path)?;
     Ok(())
 }
 
-/// Safe check that CO really lands on the core we load: +30 (more voltage, cannot destabilize)
-/// on the mapped slot should lower that core's boost a little.
+/// Probe the map. A positive offset may lower boost, but the response can be inconclusive.
 fn map_probe(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
     let d = st.preset.dur();
-    sayl!("  {D}проверка карты ядер: CO +30 (больше напряжения, безопасно) должен замедлить именно своё ядро{X}", "  {D}core map check: CO +30 (more voltage, safe) must slow down exactly its own core{X}");
+    sayl!("  {D}проверка карты ядер: CO +30 (больше напряжения) должен замедлить именно своё ядро{X}", "  {D}core map check: CO +30 (more voltage) must slow down exactly its own core{X}");
     let mut reacted = Vec::new();
     for c in 0..ctx.n() {
         let lp = ctx.topo.cores[c].lps[0];
@@ -631,17 +697,22 @@ fn map_probe(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
 fn pbo_check(ctx: &Ctx, st: &mut State, path: &Path, interactive: bool) -> Res<()> {
     let d = st.preset.dur();
     let n = ctx.n();
-    sayl!("{B}Этап 2/6 — проверка, что Curve Optimizer реально работает{X} (все ядра: CO 0 против -10)", "{B}Stage 2/6, checking that Curve Optimizer really works{X} (all cores: CO 0 vs -10)");
+    let started = Instant::now();
+    let offset = st.floor.max(-5);
+    sayl!("{B}Этап 2/6 — проверка, что Curve Optimizer реально работает{X} (все ядра: CO 0 против {offset})", "{B}Stage 2/6, checking that Curve Optimizer really works{X} (all cores: CO 0 vs {offset})");
     journal(st, path, RunKind::PboCheck)?;
     let all = ctx.topo.all_lps();
-    let (zero, ten) = (vec![0; n], vec![-10; n]);
+    let (zero, probe) = (vec![0; n], vec![offset; n]);
     let (mut s0, mut s1) = (0.0, 0.0);
     let mut failed = None;
     'outer: for _ in 0..2 {
-        for (vals, acc) in [(&zero, &mut s0), (&ten, &mut s1)] {
+        for (vals, acc) in [(&zero, &mut s0), (&probe, &mut s1)] {
             ctx.set_all(vals)?;
             match bench(ctx, ctx.heavy(), all.clone(), d.bench, ui::l("проверка PBO", "PBO check"))? {
                 Ok(r) => *acc += r,
+                Err((_, m)) if vals == &zero => {
+                    return Err(Stop::Fatal(tr!("Ошибка при CO 0: {m}", "Failure at CO 0: {m}")));
+                }
                 Err(e) => {
                     failed = Some(e);
                     break 'outer;
@@ -650,20 +721,21 @@ fn pbo_check(ctx: &Ctx, st: &mut State, path: &Path, interactive: bool) -> Res<(
         }
     }
     ctx.set_all(&zero)?;
+    st.active_secs += started.elapsed().as_secs_f64();
     st.running = None;
     if let Some((_, m)) = failed {
-        sayl!("  {Y}ошибка при CO -10 на всех ядрах ({m}) — значит есть слабое ядро, поиск это учтёт{X}", "  {Y}error at CO -10 on all cores ({m}): there is a weak core, the search will account for it{X}");
-        st.warnings.push(tr!("При проверке PBO на -10 была ошибка: как минимум одно ядро слабое.", "The PBO check at -10 had an error: at least one core is weak."));
+        sayl!("  {Y}ошибка при CO {offset} на всех ядрах ({m}) — значит есть слабое ядро, поиск это учтёт{X}", "  {Y}error at CO {offset} on all cores ({m}): there is a weak core, the search will account for it{X}");
+        st.warnings.push(tr!("При проверке PBO на {offset} была ошибка: как минимум одно ядро слабое.", "The PBO check at {offset} had an error: at least one core is weak."));
     } else {
         let gain = s1 / s0.max(1e-9) - 1.0;
         st.pbo_gain = Some(gain);
-        sayl!("  нагрузка на все ядра: CO 0 → {:.0}, CO -10 → {:.0} ед/с ({}{:+.1}%{X})", "  all-core load: CO 0 → {:.0}, CO -10 → {:.0} u/s ({}{:+.1}%{X})", s0 / 2.0, s1 / 2.0, if gain > 0.005 { G } else { Y }, gain * 100.0);
+        sayl!("  нагрузка на все ядра: CO 0 → {:.0}, CO {offset} → {:.0} ед/с ({}{:+.1}%{X})", "  all-core load: CO 0 → {:.0}, CO {offset} → {:.0} u/s ({}{:+.1}%{X})", s0 / 2.0, s1 / 2.0, if gain > 0.005 { G } else { Y }, gain * 100.0);
         if gain < 0.005 && !ctx.is_sim() {
             let w = ui::l(
                 "CO почти не влияет на скорость. Возможно, PBO выключен в BIOS (нужно Enabled/Advanced), \
-                 или процессор упирается не в питание. Подбор всё равно найдёт стабильные значения.",
+                 или процессор упирается не в питание. Проверь настройки PBO перед продолжением.",
                 "CO barely affects speed. PBO may be disabled in BIOS (needs Enabled/Advanced), \
-                 or the CPU is not power-limited. Tuning will still find stable values.",
+                 or the CPU is not power-limited. Check PBO settings before continuing.",
             );
             say!("  {Y}⚠ {w}{X}");
             st.warnings.push(w.into());
@@ -676,7 +748,7 @@ fn pbo_check(ctx: &Ctx, st: &mut State, path: &Path, interactive: bool) -> Res<(
             }
         }
     }
-    st.stage = Stage::IdleFloor;
+    st.stage = Stage::Screen;
     st.save(path)?;
     Ok(())
 }
@@ -703,209 +775,331 @@ fn print_board(st: &State) {
     }
 }
 
+fn basic_recipe(lps: &[usize], c: usize, secs: f64) -> Plan {
+    let one = vec![lps[0]];
+    [
+        (Kind::Scalar, one.clone(), 0.35),
+        (Kind::Bursty, one, 0.25),
+        (Kind::Fma256, lps.to_vec(), 0.20),
+        (Kind::Rest, Vec::new(), 0.10),
+        (Kind::Idle, lps.to_vec(), 0.10),
+    ].into_iter().map(|(kind, lps, share)| (SegSpec { kind, lps, secs: secs * share }, Some(c))).collect()
+}
+
 fn core_test(ctx: &Ctx, st: &mut State, path: &Path, c: usize, phase: Phase, v: i32) -> Res<()> {
     let d = st.preset.dur();
-    let secs = match phase {
-        Phase::Coarse => d.coarse,
-        Phase::Fine => d.fine,
-        _ => d.confirm,
+    let mut plan = if phase == Phase::Confirm {
+        core_recipe(ctx, c, d.confirm)
+    } else {
+        let secs = if phase == Phase::Coarse { d.coarse } else { d.fine };
+        basic_recipe(&ctx.topo.cores[c].lps, c, secs)
     };
-    let plan = core_recipe(ctx, c, secs);
     let est: f64 = plan.iter().map(|(s, _)| s.secs + d.gap).sum();
     sayl!("{C}▶ ядро {c}{X}: CO {B}{v:+}{X} — {} (~{})", "{C}▶ core {c}{X}: CO {B}{v:+}{X}, {} (~{})", phase.ru(), fmt_secs(est));
     journal(st, path, RunKind::CoreTest { core: c, value: v, phase })?;
-    // Others sit at their current passing values: the shared rail at idle is set by all cores
-    // together (every core alone survived -45 at idle; all of them at -45 crashed in a minute).
-    let mut prof: Vec<i32> = st.cores.iter().map(|k| k.last_pass).collect();
-    prof[c] = v;
-    ctx.set_all(&prof)?;
-    if let Some(lim) = ctx.sim_limit(c) {
-        if v <= lim - 8 {
-            sayl!("  {Y}[SIM] имитирую краш системы на этом значении{X}", "  {Y}[SIM] simulating a system crash at this value{X}");
-            std::process::exit(77);
-        }
-    }
+    // Isolate the candidate. The complete profile gets a separate idle and load test.
+    ctx.set(c, v)?;
     let t0 = Instant::now();
-    let simf = |_: Option<usize>| {
-        ctx.sim_limit(c).filter(|&l| v < l).map(|_| tr!("[SIM] ошибка вычислений", "[SIM] computation error"))
-    };
-    let out = run_seq(ctx, &tr!("ядро {c} CO {v:+}", "core {c} CO {v:+}"), &plan, d.gap, &mut |_| Ok(()), &simf)?;
-    let mut aborted = out.aborted;
-    let mut fail = out.fail.map(|(_, m)| m);
-    let mut perf = out.perf;
-
-    // Clock-stretch guard: deeper CO must not make the core slower.
-    if !aborted && fail.is_none() && phase != Phase::Confirm && !ctx.is_sim() {
-        if let Some(p) = perf {
-            let ct = &st.cores[c];
-            let reference = ct.best_perf.unwrap_or(0.0).max(ct.base_perf.unwrap_or(0.0));
-            if reference > 0.0 && p < reference * (1.0 - STRETCH) {
-                sayl!("  {Y}скорость ниже лучшей на {:.1}% — перепроверяю (clock stretching?){X}", "  {Y}speed is {:.1}% below the best, rechecking (clock stretching?){X}", (1.0 - p / reference) * 100.0);
-                let mut best = p;
-                for _ in 0..2 {
-                    match bench(ctx, Kind::Scalar, vec![ctx.topo.cores[c].lps[0]], d.perf + 1.0, ui::l("перепроверка", "recheck")) {
-                        Err(Stop::Abort) => {
-                            aborted = true;
-                            break;
-                        }
-                        Err(e) => return Err(e),
-                        Ok(Err((_, m))) => {
-                            fail = Some(m);
-                            break;
-                        }
-                        Ok(Ok(r)) => best = best.max(r),
-                    }
-                }
-                perf = Some(best);
-                if !aborted && fail.is_none() && best < reference * (1.0 - STRETCH) {
-                    fail = Some(tr!(
-                        "скорость упала на {:.1}% (clock stretching): глубже — только медленнее", "speed dropped by {:.1}% (clock stretching): deeper is only slower",
-                        (1.0 - best / reference) * 100.0
-                    ));
-                }
-            }
-        }
+    // Both recipes begin with a pinned scalar probe. Reject a repeatable loss
+    // before starting the remaining loads, especially external confirmation tools.
+    let rest = plan.split_off(1);
+    let mut out = run_core(ctx, c, &plan, d.gap)?;
+    if ctx.sim_limit(c).is_some_and(|limit| v < limit) {
+        out.fail = Some((Some(c), tr!("[SIM] ошибка вычислений", "[SIM] computation error")));
     }
-
-    ctx.set_all(&vec![0; ctx.n()])?;
+    let mut out = check_speed(ctx, &st.cores[c], d.perf, out)?;
+    if out.fail.is_none() {
+        out.fail = run_core(ctx, c, &rest, d.gap)?.fail;
+    }
+    ctx.set(c, 0)?;
     st.active_secs += t0.elapsed().as_secs_f64();
     st.running = None;
-    if aborted {
-        st.save(path)?;
-        return Err(Stop::Abort);
-    }
-    let ok = fail.is_none();
+    let ok = out.fail.is_none();
+    let note = out.fail.map(|(_, m)| m).unwrap_or_default();
     if ok {
-        if let Some(p) = perf {
-            let b = &mut st.cores[c].best_perf;
-            *b = Some(b.map_or(p, |x: f64| x.max(p)));
-        }
-        let rel = match (perf, st.cores[c].base_perf) {
-            (Some(p), Some(b)) if b > 0.0 => tr!(" · скорость {:.1}% от стока", " · speed {:.1}% of stock", p / b * 100.0),
-            _ => String::new(),
-        };
-        sayl!("  {G}✓ CO {v:+} стабильно{X}{D}{rel}{X}", "  {G}✓ CO {v:+} stable{X}{D}{rel}{X}");
+        sayl!("  {G}✓ CO {v:+} прошёл тест{X}", "  {G}✓ CO {v:+} passed{X}");
     } else {
-        say!("  {R}✗ CO {v:+}: {}{X}", fail.as_deref().unwrap_or(""));
+        say!("  {R}✗ CO {v:+}: {note}{X}");
     }
-    let floor = st.floor;
-    apply_outcome(&mut st.cores[c], floor, phase, v, ok, fail.unwrap_or_default(), perf);
+    apply_outcome(&mut st.cores[c], st.floor, phase, v, ok, note, out.perf);
     st.save(path)?;
     Ok(())
 }
 
-/// All-core idle results are noisy (-45 passed 3 min once and crashed in 50 s another time), and
-/// every failure there is a hard crash: so a failed confirmation backs off by 3, not by 1.
-fn all_outcome(a: &mut CoreTune, floor: i32, phase: Phase, v: i32, ok: bool, note: String) {
-    apply_outcome(a, floor, phase, v, ok, note, None);
-    if phase == Phase::Confirm && !ok && a.phase == Phase::Confirm {
-        a.last_pass = (v + ALL_CONFIRM_BACKOFF).min(0);
-    }
+// Keep every tested offset active through the single-thread boost probes and
+// shared load transitions. No candidate gets a pass before the entire round ends.
+fn coarse_batch(cores: &[CoreTune], order: &[usize], floor: i32) -> Option<(i32, Vec<usize>)> {
+    let next = |c: usize| next_test(&cores[c], floor);
+    let v = order
+        .iter()
+        .map(|&c| next(c))
+        .filter(|x| x.0 == Phase::Coarse)
+        .map(|x| x.1)
+        .max()?;
+    Some((
+        v,
+        order
+            .iter()
+            .copied()
+            .filter(|&c| next(c) == (Phase::Coarse, v))
+            .collect(),
+    ))
 }
 
-fn idle_floor(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
+fn shared_recipe(first: Vec<usize>, all: Vec<usize>, secs: f64) -> Plan {
+    [
+        (Kind::Bursty, first.clone(), 0.20),
+        (Kind::Rest, vec![], 0.10),
+        (Kind::NttL2, all.clone(), 0.20),
+        (Kind::Idle, all, 0.10),
+        (Kind::Bursty, first, 0.20),
+    ]
+    .into_iter()
+    .map(|(kind, lps, share)| {
+        (
+            SegSpec {
+                kind,
+                lps,
+                secs: secs * share,
+            },
+            None,
+        )
+    })
+    .collect()
+}
+
+// Compare ratios under the same workload. Lower boost under all-core FMA
+// than under single-thread INT is normal.
+fn shared_drop(now: Clocks, base: Clocks) -> bool {
+    now.effective / now.core < (base.effective / base.core) * (1.0 - STRETCH)
+}
+
+fn shared_check(ctx: &Ctx, st: &State, cores: &[usize], stock: bool) -> Res<SeqOut> {
     let d = st.preset.dur();
-    let n = ctx.n();
-    sayl!("{B}Этап 3/6 — общий предел в простое{X}: все ядра опускаются вместе (простой, пробуждения, лёгкая нагрузка)", "{B}Stage 3/6, shared idle limit{X}: all cores lowered together (idle, wake-ups, light load)");
-    if st.all.is_none() {
-        st.all = Some(CoreTune::new(usize::MAX, 0, 0));
-    }
-    loop {
-        if sys::aborted() {
+    let plan = vec![(
+        SegSpec {
+            kind: Kind::Fma256,
+            lps: ctx.topo.all_lps(),
+            secs: d.coarse * 0.2,
+        },
+        None,
+    )];
+    let mut prior = None;
+    for attempt in 0..2 {
+        let mut out = run_seq(ctx, "FMA", &plan, d.gap, &mut |_| Ok(()), &|_| None)?;
+        if out.aborted {
             return Err(Stop::Abort);
         }
-        let a = st.all.as_ref().unwrap();
-        if a.phase == Phase::Done {
+        if out.fail.is_some() || ctx.is_sim() {
+            return Ok(out);
+        }
+        let Some((rate, rows)) = out.shared.as_ref().filter(|(r, v)| *r > 0.0 && v.len() == ctx.n()) else {
+            if attempt == 0 {
+                continue;
+            }
+            return Err(Stop::Fatal(tr!(
+                "Неполные данные T0 под общей нагрузкой",
+                "Incomplete T0 readings under combined load"
+            )));
+        };
+        let (bad, slow) = if stock {
+            (cores.iter().copied().find(|&c| rows[c].large_gap()), false)
+        } else {
+            let Some((speed, base)) = st.shared_baseline.as_ref().filter(|(_, v)| v.len() == rows.len()) else {
+                return Err(Stop::Fatal("Missing CO 0 FMA baseline".into()));
+            };
+            (
+                cores.iter().copied().find(|&c| shared_drop(rows[c], base[c])),
+                *rate < speed * (1.0 - STRETCH),
+            )
+        };
+        if bad.is_none() && !slow {
+            return Ok(out);
+        }
+        if attempt == 0 {
+            prior = Some((bad, slow));
+            sayl!(
+                "  Перепроверяю просадку под общей нагрузкой",
+                "  Rechecking combined load regression"
+            );
+            continue;
+        }
+        let same = prior.is_some_and(|(c, _)| bad.is_some() && bad == c);
+        if !same && !(slow && prior.is_some_and(|(_, s)| s)) {
+            return Err(Stop::Fatal(tr!(
+                "Замеры FMA расходятся. Проверь фоновую нагрузку.",
+                "Inconsistent FMA samples. Check background tasks."
+            )));
+        }
+        out.fail = Some((
+            if same { bad } else { None },
+            tr!(
+                "Повторная просадка T0 или скорости FMA",
+                "Repeated T0 or FMA throughput drop"
+            ),
+        ));
+        return Ok(out);
+    }
+    unreachable!()
+}
+
+fn group_probe(ctx: &Ctx, st: &mut State, path: &Path, v: i32, cores: Vec<usize>) -> Res<()> {
+    let d = st.preset.dur();
+    let mut profile = vec![0; ctx.n()];
+    for &c in &cores {
+        profile[c] = v;
+    }
+    sayl!(
+        "  Проба CO {v:+} · ядра {cores:?} · T0 и совместная нагрузка",
+        "  Trial CO {v:+} · cores {cores:?} · T0 and combined load"
+    );
+    journal(
+        st,
+        path,
+        RunKind::GroupProbe {
+            cores: cores.clone(),
+            value: v,
+        },
+    )?;
+    let started = Instant::now();
+    ctx.set_all(&profile)?;
+    let mut perf = vec![None; ctx.n()];
+    let mut fail = None;
+    for &c in &cores {
+        let mut plan = scalar(ctx, c, d.perf);
+        plan.push((
+            SegSpec {
+                kind: Kind::Bursty,
+                lps: vec![ctx.topo.cores[c].lps[0]],
+                secs: d.coarse * 0.1,
+            },
+            Some(c),
+        ));
+        let out = run_seq(
+            ctx,
+            &tr!("ядро {c}", "core {c}"),
+            &plan,
+            d.gap,
+            &mut |_| Ok(()),
+            &|_| None,
+        )?;
+        if out.aborted {
+            return Err(Stop::Abort);
+        }
+        let out = check_speed(ctx, &st.cores[c], d.perf, out)?;
+        perf[c] = out.perf;
+        fail = out.fail;
+        if ctx.sim_limit(c).is_some_and(|limit| v < limit) {
+            fail = Some((Some(c), "[SIM]".into()));
+        }
+        if fail.is_some() {
             break;
         }
-        let (phase, v) = next_test(a, st.floor);
-        let secs = match phase {
-            Phase::Coarse => d.idle_coarse,
-            Phase::Fine => d.idle_fine,
-            _ => d.idle_confirm,
-        };
-        let plan = idle_recipe(ctx, secs);
-        let est: f64 = plan.iter().map(|(s, _)| s.secs + d.gap).sum();
-        sayl!("{C}▶ все ядра{X}: CO {B}{v:+}{X} — {} (~{})", "{C}▶ all cores{X}: CO {B}{v:+}{X}, {} (~{})", phase.ru(), fmt_secs(est));
-        journal(st, path, RunKind::AllCore { value: v, phase })?;
-        ctx.set_all(&vec![v; n])?;
-        if ctx.is_sim() && v <= SIM_IDLE_FLOOR - 8 {
-            sayl!("  {Y}[SIM] имитирую краш системы на этом значении{X}", "  {Y}[SIM] simulating a system crash at this value{X}");
-            std::process::exit(77);
-        }
-        let t0 = Instant::now();
-        let simf = |_: Option<usize>| (ctx.is_sim() && v < SIM_IDLE_FLOOR).then(|| tr!("[SIM] ошибка в простое", "[SIM] error at idle"));
-        let out = run_seq(ctx, &tr!("все ядра CO {v:+}", "all cores CO {v:+}"), &plan, d.gap, &mut |_| Ok(()), &simf)?;
-        ctx.set_all(&vec![0; n])?;
-        st.active_secs += t0.elapsed().as_secs_f64();
-        st.running = None;
+    }
+    if fail.is_none() {
+        fail = shared_check(ctx, st, &cores, false)?.fail;
+    }
+    if fail.is_none() {
+        let plan = shared_recipe(ctx.topo.first_lps(), ctx.topo.all_lps(), d.coarse);
+        let out = run_seq(ctx, "CO", &plan, d.gap, &mut |_| Ok(()), &|_| None)?;
         if out.aborted {
-            st.save(path)?;
             return Err(Stop::Abort);
         }
-        let fail = out.fail.map(|(_, m)| m);
-        match &fail {
-            None => sayl!("  {G}✓ все ядра на CO {v:+} стабильны{X}", "  {G}✓ all cores at CO {v:+} stable{X}"),
-            Some(m) => sayl!("  {R}✗ все ядра на CO {v:+}: {m}{X}", "  {R}✗ all cores at CO {v:+}: {m}{X}"),
-        }
-        let floor = st.floor;
-        all_outcome(st.all.as_mut().unwrap(), floor, phase, v, fail.is_none(), fail.unwrap_or_default());
-        st.save(path)?;
+        fail = out.fail;
     }
-    let a = st.all.as_ref().unwrap();
-    let base = a.limit.unwrap_or(0);
-    let hist: String = a.history.iter().map(|h| format!("{}{:+}{X} ", if h.ok { G } else { R }, h.value)).collect();
-    sayl!("  все ядра: {hist}→ {G}{B}общий предел {base:+}{X}", "  all cores: {hist}→ {G}{B}shared limit {base:+}{X}");
-    st.base = base;
-    st.warnings.push(if base <= st.floor {
-        tr!(
-            "Все ядра вместе прошли проверку простоя вплоть до нижней границы {base:+} (глубже не проверялось: --floor).",
-            "All cores together passed the idle check down to the lower bound {base:+} (deeper was not tested: --floor)."
-        )
-    } else {
-        tr!(
-            "Общий предел в простое (все ядра вместе): {base:+}. Ниже него ядра опускались только по одному.",
-            "Shared idle limit (all cores together): {base:+}. Below it cores were lowered one at a time."
-        )
-    });
-    for ct in st.cores.iter_mut() {
-        ct.last_pass = base;
-        if base <= st.floor {
-            ct.limit = Some(base);
-            ct.phase = Phase::Done;
-        }
+    let retained = ctx.get_all()? == profile;
+    ctx.set_all(&vec![0; ctx.n()])?;
+    if !retained {
+        return Err(Stop::Fatal(tr!(
+            "CO изменился во время пробы",
+            "CO changed during the probe"
+        )));
     }
+    st.active_secs += started.elapsed().as_secs_f64();
+    st.running = None;
+    if let Some((who, reason)) = &fail {
+        sayl!(
+            "  Ошибка CO {v:+} {who:?} · {reason}",
+            "  Failed CO {v:+} {who:?} · {reason}"
+        );
+    }
+    let offender = fail.as_ref().and_then(|x| x.0).filter(|c| cores.contains(c));
+    for c in cores {
+        // A named failure rejects just that core. All others must retry.
+        if offender.is_some_and(|bad| bad != c) {
+            continue;
+        }
+        let note = fail.as_ref().map(|x| x.1.clone()).unwrap_or_default();
+        apply_outcome(
+            &mut st.cores[c],
+            st.floor,
+            Phase::Coarse,
+            v,
+            fail.is_none(),
+            note,
+            perf[c],
+        );
+    }
+    st.save(path)?;
+    Ok(())
+}
+
+fn screen(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
+    sayl!("{B}Этап 3/6 — предварительная проверка каждого ядра{X}", "{B}Stage 3/6, per-core screening{X}");
+    ctx.set_all(&vec![0; ctx.n()])?;
+    let order = ctx.topo.test_order();
+    while let Some((v,cores)) = coarse_batch(&st.cores,&order,st.floor) {
+        if v < -2 * COARSE_STEP { break; }
+        if sys::aborted() { return Err(Stop::Abort); }
+        group_probe(ctx,st,path,v,cores)?;
+    }
+    print_board(st);
+    sayl!("  Это предварительные замеры. Дождись проверки профиля.", "  Preliminary measurements only. Wait for profile validation.");
     st.stage = Stage::Search;
     st.save(path)?;
     Ok(())
 }
 
+fn next_position(order: &[usize], cursor: usize, cores: &[CoreTune]) -> Option<usize> {
+    (1..=order.len())
+        .map(|k| (cursor + k) % order.len())
+        .find(|&pos| cores[order[pos]].phase != Phase::Done)
+}
+
 fn search(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
-    sayl!(
-        "{B}Этап 4/6 — опускаю ядра по одному{X} от общего предела {:+} шагом {PUSH_STEP} (остальные ядра на своих текущих значениях)", "{B}Stage 4/6, lowering cores one at a time{X} from the shared limit {:+} in steps of {PUSH_STEP} (other cores stay at their current values)",
-        st.base
-    );
-    print_board(st);
+    sayl!("{B}Этап 4/6 — уточнение и подтверждение по ядрам{X}", "{B}Stage 4/6, per-core refinement and confirmation{X}");
+    ctx.set_all(&vec![0; ctx.n()])?;
+    let order = ctx.topo.test_order();
     loop {
         if sys::aborted() {
             return Err(Stop::Abort);
         }
-        let n = st.cores.len();
-        let Some(c) = (1..=n).map(|k| (st.rr + k) % n).find(|&c| st.cores[c].phase != Phase::Done) else {
-            break;
-        };
-        st.rr = c;
-        let (phase, v) = next_push(&st.cores[c], st.floor);
-        if phase == Phase::Confirm {
-            let ct = &mut st.cores[c];
-            ct.limit = Some(ct.last_pass);
-            ct.phase = Phase::Done;
-            st.save(path)?;
-            print_board(st);
+        if st.cores.iter().any(|ct| ct.unstable_at_zero) {
+            return Err(Stop::Fatal(tr!("Ошибка подтверждения при CO 0. Проверь систему.", "Confirmation failed at CO 0. Check system stability.")));
+        }
+        if let Some((v,cores)) = coarse_batch(&st.cores,&order,st.floor) {
+            group_probe(ctx,st,path,v,cores)?;
             continue;
         }
+        // rr is the round-robin cursor. Only the schedule is sorted, never the CO vector.
+        let Some(pos) = next_position(&order, st.rr, &st.cores) else {
+            break;
+        };
+        st.rr = pos;
+        let c = order[pos];
+        let (phase, v) = next_test(&st.cores[c], st.floor);
         core_test(ctx, st, path, c, phase, v)?;
-
+        if phase == Phase::Confirm {
+            print_board(st);
+        }
+    }
+    let at_floor: Vec<_> = st.cores.iter().filter(|k| k.limit == Some(st.floor)).map(|k| k.idx).collect();
+    if !at_floor.is_empty() {
+        st.warnings.push(tr!(
+            "Ядра {:?} прошли нижнюю границу поиска {}. Более отрицательные значения не проверялись.",
+            "Cores {:?} passed the search floor of {}. More negative offsets were not tested.",
+            at_floor, st.floor
+        ));
     }
     let profile: Vec<i32> = st.cores.iter().map(|k| (k.limit.unwrap_or(0) + st.margin).min(0)).collect();
     sayl!("{G}Пределы найдены.{X} Профиль для общей проверки (предел + запас {}): {}", "{G}Limits found.{X} Profile for the all-core check (limit + margin {}): {}", st.margin, fmt_vals(&profile));
@@ -928,19 +1122,44 @@ fn validate(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
         st.validate_rounds + 1,
         fmt_vals(&profile)
     );
+    journal(st, path, RunKind::Validate { core: None })?;
     ctx.set_all(&profile)?;
-    let plan = validate_recipe(ctx, d.validate);
+    let mut plan = idle_recipe(ctx, d.idle);
+    plan.extend(validate_recipe(ctx, d.validate));
     let t0 = Instant::now();
     let simf = |core: Option<usize>| {
         let c = core?;
         let l = ctx.sim_vlimit(c)?;
         (profile[c] < l).then(|| tr!("[SIM] ошибка на общей проверке", "[SIM] error in the all-core check"))
     };
-    let out = {
+    // The margin changes the operating point. Re-measure every T0 with all offsets active.
+    let mut failure = None;
+    for c in ctx.topo.test_order() {
+        journal(st, path, RunKind::Validate { core: Some(c) })?;
+        let out = run_core(ctx, c, &scalar(ctx, c, d.perf), d.gap)?;
+        let out = check_speed(ctx, &st.cores[c], d.perf, out)?;
+        st.cores[c].validated = out.clocks;
+        if out.fail.is_some() {
+            failure = Some(out);
+            break;
+        }
+    }
+    if failure.is_none() && !ctx.is_sim() {
+        journal(st, path, RunKind::Validate { core: None })?;
+        let out = shared_check(ctx, st, &ctx.topo.test_order(), false)?;
+        if out.fail.is_some() { failure = Some(out); }
+    }
+    let out = if let Some(out) = failure {
+        out
+    } else {
         let mut on_seg = |core: Option<usize>| journal(st, path, RunKind::Validate { core });
         run_seq(ctx, ui::l("общая проверка", "all-core check"), &plan, d.gap, &mut on_seg, &simf)?
     };
+    let retained = ctx.get_all()? == profile;
     ctx.set_all(&vec![0; n])?;
+    if !retained {
+        return Err(Stop::Fatal(tr!("CO изменился во время общей проверки", "CO changed during validation")));
+    }
     st.active_secs += t0.elapsed().as_secs_f64();
     st.running = None;
     if out.aborted {
@@ -950,7 +1169,7 @@ fn validate(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
     st.validate_rounds += 1;
     match out.fail {
         None => {
-            sayl!("  {G}✓ профиль стабилен на всех нагрузках{X}", "  {G}✓ profile stable under all loads{X}");
+            sayl!("  {G}✓ профиль прошёл проверку{X}", "  {G}✓ profile passed validation{X}");
             st.stage = Stage::FinalBench;
         }
         Some((core, m)) => {
@@ -972,6 +1191,7 @@ fn final_bench(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
     let d = st.preset.dur();
     let n = ctx.n();
     sayl!("{B}Этап 6/6 — замер прироста{X}: сток против профиля, по очереди", "{B}Stage 6/6, measuring the gain{X}: stock vs profile, alternating");
+    let started = Instant::now();
     journal(st, path, RunKind::FinalBench)?;
     let profile = st.profile.clone().unwrap_or_else(|| vec![0; n]);
     let zeros = vec![0; n];
@@ -1004,7 +1224,9 @@ fn final_bench(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
                         ctx.set_all(&zeros)?;
                         st.running = None;
                         if i == 1 {
-                            bump(st, core, &tr!("ошибка на финальном замере: {m}", "error in the final measurement: {m}"));
+                            if !alignment::rollback(st) {
+                                bump(st, core, &tr!("ошибка на финальном замере: {m}", "error in the final measurement: {m}"));
+                            }
                             st.stage = Stage::Validate;
                             st.save(path)?;
                             return Ok(());
@@ -1021,6 +1243,7 @@ fn final_bench(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
     st.gains = Some(Gains { fma: g(0), ntt: g(1), single: g(2), temp_stock: avg(&temps[0]), temp_profile: avg(&temps[1]) });
     ctx.set_all(&st.original.clone())?;
     st.running = None;
+    st.active_secs += started.elapsed().as_secs_f64();
     st.stage = Stage::Done;
     st.save(path)?;
     Ok(())
@@ -1037,7 +1260,18 @@ pub struct Columns {
 }
 
 pub fn columns(st: &State) -> Option<Columns> {
+    let confirmed = |ct: &CoreTune| {
+        !ct.unstable_at_zero && ct.phase == Phase::Done && ct.history.last().is_some_and(|a| {
+            a.ok && a.phase == Phase::Confirm && Some(a.value) == ct.limit
+        })
+    };
+    if st.version != VERSION || st.stage != Stage::Done || st.validate_rounds == 0 || !st.cores.iter().all(confirmed) {
+        return None;
+    }
     let reco = st.profile.clone()?;
+    if reco.len() != st.cores.len() {
+        return None;
+    }
     let max = st
         .cores
         .iter()
@@ -1052,6 +1286,12 @@ pub fn report(st: &State) -> String {
     let mut s = String::new();
     wl!(s, "CoTuner — подбор Curve Optimizer по ядрам", "CoTuner: per-core Curve Optimizer tuning");
     let _ = writeln!(s, "CPU: {}", st.cpu);
+    if let Some(old) = &st.before_alignment {
+        wl!(s, "До Voltage Alignment (для отката): {}", "Before Voltage Alignment (rollback): {}", fmt_vals(old));
+    }
+    if let Some(rank) = &st.preference {
+        wl!(s, "Приоритет ядер · {}", "Core preference · {}", rank.label());
+    }
     wl!(s,
         "Пресет: {} · время тестов: {} · крашей по ходу: {} · раундов общей проверки: {}", "Preset: {} · test time: {} · crashes along the way: {} · all-core check rounds: {}",
         st.preset.name(),
@@ -1082,9 +1322,15 @@ pub fn report(st: &State) -> String {
         );
     }
     let _ = writeln!(s);
-    wl!(s, "MAX       — предел, прошедший долгий тест ядра (без запаса).", "MAX       = the limit that passed the long per-core test (no margin).");
-    wl!(s, "РЕКОМЕНД. — проверено всеми ядрами вместе. Это и вбивай в BIOS.", "RECOMMEND = verified with all cores together. Enter this in BIOS.");
-    wl!(s, "SAFE      — РЕКОМЕНД. + 3, если вдруг будут редкие вылеты/WHEA.", "SAFE      = RECOMMEND + 3, in case of rare crashes/WHEA.");
+    wl!(s, "РЕКОМЕНД. — профиль, прошедший общую проверку. Смена буста требует нового подбора.", "RECOMMEND passed profile validation. Tune again after changing boost.");
+    wl!(s, "MAX без запаса. SAFE ближе к нулю на 3 пункта. Эти варианты отдельно не проверялись в сборе.", "MAX has no margin. SAFE adds 3 steps. These alternatives were not validated as complete profiles.");
+    for ct in &st.cores {
+        if let (Some(base), Some(now)) = (ct.baseline, ct.validated) {
+            wl!(s, "Ядро {} · МГц (CO 0 → профиль) · Core {:.0} → {:.0} · T0 Effective {:.0} → {:.0} · T0 P90 {:.0} → {:.0}",
+                   "Core {} · MHz (CO 0 → profile) · Core {:.0} → {:.0} · T0 Effective {:.0} → {:.0} · T0 P90 {:.0} → {:.0}",
+                   ct.idx, base.core, now.core, base.effective, now.effective, base.peak, now.peak);
+        }
+    }
     if let Some(g) = &st.gains {
         let _ = writeln!(s);
         wl!(s,
@@ -1093,7 +1339,6 @@ pub fn report(st: &State) -> String {
             g.ntt * 100.0,
             g.single * 100.0
         );
-        wl!(s, "(одно ядро на стоке и так упирается в заводской потолок частоты — там прирост мал, основной выигрыш в многопотоке и температурах)", "(a single core already hits the factory clock ceiling at stock, so the gain there is small; the main win is multi-thread and temperatures)");
         if let (Some(a), Some(b)) = (g.temp_stock, g.temp_profile) {
             wl!(s, "Температура при нагрузке на все ядра: сток {a:.1}°C → профиль {b:.1}°C ({:+.1}°C)", "Temperature under all-core load: stock {a:.1}°C → profile {b:.1}°C ({:+.1}°C)", b - a);
         }
@@ -1118,7 +1363,7 @@ pub fn report(st: &State) -> String {
 }
 
 fn finish(ctx: &Ctx, st: &mut State, _path: &Path) -> Res<()> {
-    let _ = ctx.set_all(&st.original.clone());
+    ctx.set_all(&st.original)?;
     if !ctx.is_sim() {
         sys::delete_resume_task();
     }
@@ -1135,6 +1380,8 @@ fn finish(ctx: &Ctx, st: &mut State, _path: &Path) -> Res<()> {
 }
 
 fn run_inner(ctx: &Ctx, st: &mut State, path: &Path, interactive: bool) -> Res<()> {
+    st.preference = ctx.topo.preference.clone();
+    say!("  {}", ctx.topo.preference_label());
     resolve_journal(st, path)?;
     if !ctx.is_sim() && st.stage != Stage::Done {
         if let Ok(exe) = std::env::current_exe() {
@@ -1150,9 +1397,10 @@ fn run_inner(ctx: &Ctx, st: &mut State, path: &Path, interactive: bool) -> Res<(
         match st.stage {
             Stage::Calibrate => calibrate(ctx, st, path)?,
             Stage::PboCheck => pbo_check(ctx, st, path, interactive)?,
-            Stage::IdleFloor => idle_floor(ctx, st, path)?,
+            Stage::Screen => screen(ctx, st, path)?,
             Stage::Search => search(ctx, st, path)?,
             Stage::Validate => validate(ctx, st, path)?,
+            Stage::FinalBench if st.align => alignment::run(ctx, st, path)?,
             Stage::FinalBench => final_bench(ctx, st, path)?,
             Stage::Done => return finish(ctx, st, path),
         }
@@ -1161,15 +1409,29 @@ fn run_inner(ctx: &Ctx, st: &mut State, path: &Path, interactive: bool) -> Res<(
 
 /// Run / resume the whole pipeline. Always leaves CO at BIOS values and state saved.
 pub fn run(ctx: &Ctx, st: &mut State, path: &Path, interactive: bool) -> Result<(), String> {
+    if st.sim != ctx.is_sim() || st.cpu != ctx.cpu || st.cores.len() != ctx.n()
+        || st.original.len() != ctx.n() || st.profile.as_ref().is_some_and(|p| p.len() != ctx.n())
+        || st.before_alignment.as_ref().is_some_and(|p| p.len() != ctx.n())
+        || st.cores.iter().zip(&ctx.topo.cores).any(|(a, b)| (a.idx, a.ccd, a.slot) != (b.idx, b.ccd, b.slot))
+    {
+        return Err(tr!("Изменилась конфигурация CPU. Начни новый подбор.", "CPU configuration changed. Start a new tuning run."));
+    }
     let r = run_inner(ctx, st, path, interactive);
     let cleanup = |st: &mut State| {
-        let _ = ctx.set_all(&st.original.clone());
+        // Attempt every core even when one SMU write fails.
+        let mut restored = Ok(());
+        for (c, &value) in st.original.iter().enumerate() {
+            if let Err(e) = ctx.set(c, value) {
+                restored = Err(e);
+            }
+        }
         st.running = None;
         let _ = st.save(path);
         if !ctx.is_sim() {
             sys::delete_resume_task();
         }
         sys::mark_cleaned();
+        restored.map_err(|e| tr!("Не удалось вернуть CO. Перезагрузи ПК. {e}", "Could not restore CO. Reboot the PC. {e}"))
     };
     match r {
         Ok(()) => {
@@ -1177,13 +1439,13 @@ pub fn run(ctx: &Ctx, st: &mut State, path: &Path, interactive: bool) -> Result<
             Ok(())
         }
         Err(Stop::Abort) => {
-            cleanup(st);
+            cleanup(st)?;
             sayl!("\n{Y}Остановлено.{X} Прогресс сохранён, CO возвращены к значениям BIOS.", "\n{Y}Stopped.{X} Progress saved, CO restored to the BIOS values.");
             sayl!("Продолжить с этого места: {B}cotuner resume{X} (или пункт 5 в меню).", "Continue from here: {B}cotuner resume{X} (or menu item 5).");
             Ok(())
         }
         Err(Stop::Fatal(e)) => {
-            cleanup(st);
+            cleanup(st)?;
             Err(e)
         }
     }
@@ -1193,7 +1455,9 @@ pub fn new_state(ctx: &Ctx, preset: Preset, floor: i32, margin: i32) -> Result<S
     let original = ctx.get_all()?;
     let n = ctx.n();
     Ok(State {
-        version: 1,
+        version: VERSION,
+        grouped_search: true,
+        shared_baseline: None,
         preset,
         floor,
         margin,
@@ -1201,8 +1465,11 @@ pub fn new_state(ctx: &Ctx, preset: Preset, floor: i32, margin: i32) -> Result<S
         sim: ctx.is_sim(),
         stage: Stage::Calibrate,
         cores: ctx.topo.cores.iter().map(|c| CoreTune::new(c.idx, c.ccd, c.slot)).collect(),
+        preference: ctx.topo.preference.clone(),
         original,
         profile: None,
+        align: false,
+        before_alignment: None,
         validate_rounds: 0,
         pbo_gain: None,
         warnings: Vec::new(),
@@ -1212,8 +1479,6 @@ pub fn new_state(ctx: &Ctx, preset: Preset, floor: i32, margin: i32) -> Result<S
         rr: n - 1,
         started: sys::now_unix(),
         active_secs: 0.0,
-        all: None,
-        base: 0,
     })
 }
 
@@ -1225,16 +1490,22 @@ fn plan_secs(plan: &Plan, gap: f64) -> f64 {
 
 pub fn estimate(n: usize, p: Preset) -> f64 {
     let d = p.dur();
-    let per_core = 3.0 * d.coarse + 3.0 * d.fine + 1.3 * d.confirm;
-    let idle = 3.0 * d.idle_coarse + 3.0 * d.idle_fine + 1.2 * d.idle_confirm + 3.0 * 150.0;
-    (idle + n as f64 * per_core + 1.3 * d.validate + 12.0 * d.bench + n as f64 * d.perf) * 1.08
+    let n = n as f64;
+    // Estimate for a core reaching the middle of the SMU range, then two bisections.
+    let coarse = (-crate::smu::CO_MIN as f64 / (2 * COARSE_STEP) as f64).ceil() + 1.0;
+    let overhead = d.gap + 0.25;
+    let group = d.coarse + 6.0 * overhead;
+    let short = coarse * (d.perf + 0.1 * d.coarse + 2.0 * overhead + group / n.max(1.0))
+        + 2.0 * (d.fine + 5.0 * overhead);
+    let per_core = short + d.confirm + 3.0 * d.perf + 2.0;
+    (n * per_core + d.idle + d.validate + 22.0 * d.bench) * 1.08
 }
 
 pub fn status(st: &State) {
     sayl!("Этап: {:?} · пресет {} · крашей {} · время тестов {}", "Stage: {:?} · preset {} · crashes {} · test time {}", st.stage, st.preset.name(), st.crashes, fmt_secs(st.active_secs));
     print_board(st);
-    if let Some(p) = &st.profile {
-        sayl!("Профиль: {}", "Profile: {}", fmt_vals(p));
+    if st.stage != Stage::Done && st.profile.is_some() {
+        sayl!("Проверка профиля не завершена.", "Profile validation is incomplete.");
     }
     if st.stage == Stage::Done {
         for l in report(st).lines() {
@@ -1397,12 +1668,151 @@ mod tests {
     }
 
     #[test]
+    fn preferred_order_rotates_without_reordering_results() {
+        let order = [2, 0, 1];
+        let limits = [-7, -30, -12];
+        let mut cores: Vec<_> = (0..3).map(|i| CoreTune::new(i, 0, i as u8)).collect();
+        let mut cursor = order.len() - 1;
+        let mut visits = Vec::new();
+        while let Some(pos) = next_position(&order, cursor, &cores) {
+            cursor = pos;
+            let c = order[pos];
+            visits.push(c);
+            let (phase, v) = next_test(&cores[c], crate::smu::CO_MIN);
+            apply_outcome(&mut cores[c], crate::smu::CO_MIN, phase, v, v >= limits[c], String::new(), None);
+        }
+        assert_eq!(&visits[..6], &[2, 0, 1, 2, 0, 1]);
+        assert_eq!(cores.iter().map(|ct| ct.limit.unwrap()).collect::<Vec<_>>(), limits);
+    }
+
+    #[test]
+    fn six_core_limits_are_independent_and_confirmed_even_at_floor() {
+        let limits = [-7, -12, -12, -11, -8, -8];
+        for (i, limit) in limits.into_iter().enumerate() {
+            let mut core = CoreTune::new(i, 0, i as u8);
+            for _ in 0..15 {
+                let (phase, v) = next_test(&core, -25);
+                apply_outcome(&mut core, -25, phase, v, v >= limit, String::new(), None);
+                if core.phase == Phase::Done {
+                    break;
+                }
+            }
+            assert_eq!(core.limit, Some(limit));
+            assert_eq!(core.history[0].value, -5);
+            assert!(core.history.last().is_some_and(|a| a.ok && a.phase == Phase::Confirm));
+        }
+        let mut core = CoreTune::new(0, 0, 0);
+        for v in [-5, -10, -15, -20, -25] {
+            apply_outcome(&mut core, -25, Phase::Coarse, v, true, String::new(), None);
+        }
+        assert_eq!(core.limit, None);
+        assert_eq!(next_test(&core, -25), (Phase::Confirm, -25));
+    }
+
+    #[test]
+    fn batch_retries_unfinished_cores_and_honors_floor() {
+        let mut cores = [CoreTune::new(0,0,0),CoreTune::new(1,0,1)];
+        for v in [-5,-10,-15] {
+            assert_eq!(coarse_batch(&cores,&[1,0],-33),Some((v,vec![1,0])));
+            for ct in &mut cores {
+                apply_outcome(ct,-33,Phase::Coarse,v,true,String::new(),None);
+            }
+        }
+        apply_outcome(&mut cores[1],-33,Phase::Coarse,-20,false,String::new(),None);
+        for v in [-20,-25,-30,-33] {
+            assert_eq!(coarse_batch(&cores,&[1,0],-33),Some((v,vec![0])));
+            apply_outcome(&mut cores[0],-33,Phase::Coarse,v,true,String::new(),None);
+        }
+        assert_eq!(coarse_batch(&cores,&[1,0],-33),None);
+        assert_eq!(next_test(&cores[1],-33).0,Phase::Fine);
+    }
+
+    #[test]
+    fn normal_screen_budget_and_workloads() {
+        let d = Preset::Normal.dur();
+        let plan = shared_recipe(vec![0,2,4,6,8,10],(0..12).collect(),d.coarse);
+        let shared = plan.iter().map(|(s,_)| s.secs+d.gap).sum::<f64>() + d.coarse*0.2 + d.gap;
+        assert!((shared-d.coarse-6.0*d.gap).abs()<1e-6);
+        assert!(plan.iter().all(|(s,_)|matches!(s.kind, Kind::Bursty|Kind::Idle|Kind::Rest|Kind::NttL2)));
+        let secs = 6.0*2.0*(d.perf+1.0) + 4.0*d.bench + d.coarse*0.2
+            + 2.0*(6.0*(d.perf+d.coarse*0.1+2.0*d.gap)+shared);
+        assert!(secs < 360.0);
+        let base = Clocks {core:4900.0,effective:4895.0,peak:4900.0};
+        assert!(!shared_drop(Clocks{core:4700.0,effective:4695.0,..base},base));
+        assert!(shared_drop(Clocks{effective:4700.0,..base},base));
+    }
+
+    #[test]
+    fn interrupted_group_never_advances() {
+        let path = std::env::temp_dir().join(format!("cotuner-group-{}.json",std::process::id()));
+        let mut st: State = serde_json::from_value(serde_json::json!({
+            "version": VERSION, "preset": "Normal", "floor": -50, "margin": 2,
+            "cpu": "test", "sim": true, "stage": "Screen", "cores": [CoreTune::new(0,0,0),CoreTune::new(1,0,1)],
+            "original": [0,0], "validate_rounds": 0, "warnings": [],
+            "crashes": 0, "rr": 0, "started": 0, "active_secs": 0.0
+        })).unwrap();
+        assert!(!st.grouped_search);
+        st.grouped_search = true;
+        journal(&mut st,&path,RunKind::GroupProbe {cores:vec![0,1],value:-5}).unwrap();
+        let mut loaded = State::load(&path).unwrap();
+        assert!(resolve_journal(&mut loaded,&path).is_ok());
+        let recovered = State::load(&path).unwrap();
+        assert!(recovered.running.is_none() && recovered.grouped_search);
+        assert!(recovered.cores.iter().all(|c| c.last_pass == 0 && c.fail_at == Some(-5) && c.phase == Phase::Fine));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn hide_unvalidated_profile() {
+        let mut ct = CoreTune::new(0, 0, 0);
+        apply_outcome(&mut ct, -5, Phase::Coarse, -5, true, String::new(), None);
+        apply_outcome(&mut ct, -5, Phase::Confirm, -5, true, String::new(), None);
+        let mut st: State = serde_json::from_value(serde_json::json!({
+            "version": VERSION, "preset": "Normal", "floor": -5, "margin": 2,
+            "cpu": "test", "sim": true, "stage": "Validate", "cores": [ct],
+            "original": [0], "profile": [-3], "validate_rounds": 0, "warnings": [],
+            "crashes": 0, "rr": 0, "started": 0, "active_secs": 0.0
+        })).unwrap();
+        assert!(columns(&st).is_none());
+        assert!(!st.align);
+        assert!(st.before_alignment.is_none());
+        st.before_alignment = st.profile.replace(vec![-4]);
+        assert!(alignment::rollback(&mut st));
+        assert_eq!(st.profile.as_deref(), Some(&[-3][..]));
+        assert!(!alignment::rollback(&mut st));
+        st.validate_rounds = 1;
+        st.stage = Stage::FinalBench;
+        assert!(columns(&st).is_none());
+        st.stage = Stage::Done;
+        assert_eq!(columns(&st).unwrap().reco, [-3]);
+        st.version = 1;
+        assert!(columns(&st).is_none());
+        st.version = VERSION;
+        st.cores[0].unstable_at_zero = true;
+        assert!(columns(&st).is_none());
+        st.cores[0].unstable_at_zero = false;
+        st.cores[0].history.clear();
+        assert!(columns(&st).is_none());
+    }
+
+    #[test]
     fn search_finds_exact_limit() {
         for limit in -50..=0 {
             let (found, tests) = simulate(limit, -50);
             assert_eq!(found, limit, "limit {limit}");
             assert!(tests <= 14, "too many tests ({tests}) for limit {limit}");
         }
+    }
+
+    #[test]
+    fn default_tune_reaches_strong_cores_and_honors_an_explicit_floor() {
+        let args = crate::parse(&["tune".into()]).unwrap();
+        assert_eq!(args.floor, crate::smu::CO_MIN);
+        for limit in [-7, -12, -25, -30, -38, crate::smu::CO_MIN] {
+            assert_eq!(simulate(limit, args.floor).0, limit);
+        }
+        let bounded = crate::parse(&["tune".into(), "--floor".into(), "-18".into()]).unwrap();
+        assert_eq!(simulate(-30, bounded.floor).0, -18);
     }
 
     #[test]

@@ -4,7 +4,10 @@
 //! (FerroTune) run the same code in their own console window via [`run_hosted`].
 
 pub mod api;
+mod clocks;
+mod intel;
 mod pawnio;
+mod preference;
 mod prime95;
 mod probe;
 mod runner;
@@ -30,6 +33,7 @@ struct Args {
     sim: bool,
     preset: Option<Preset>,
     floor: i32,
+    align: bool,
     margin: i32,
     auto: bool,
     pause: bool,
@@ -44,7 +48,7 @@ struct Args {
 }
 
 fn parse(raw: &[String]) -> Result<Args, String> {
-    let mut a = Args { cmd: "menu".into(), sim: false, preset: None, floor: -30, margin: 2, auto: false, pause: false, co: 0, caps: vec![100, 80, 60, 40], idle_each: None, no_yc: false, force: false, minutes: 10.0, test: "all".into(), values: vec![0, -5, -10, -12, -15, -18, -20, -23, -25] };
+    let mut a = Args { cmd: "menu".into(), sim: false, preset: None, floor: smu::CO_MIN, margin: 2, align: false, auto: false, pause: false, co: 0, caps: vec![100, 80, 60, 40], idle_each: None, no_yc: false, force: false, minutes: 10.0, test: "all".into(), values: vec![0, -5, -10, -12, -15, -18, -20, -23, -25] };
     let mut it = raw.iter();
     let mut cmd_set = false;
     while let Some(s) = it.next() {
@@ -56,8 +60,9 @@ fn parse(raw: &[String]) -> Result<Args, String> {
             "--pause" => a.pause = true,
             "--preset" => {
                 let v = it.next().ok_or_else(|| tr!("--preset: нужно quick|normal|thorough", "--preset: expected quick|normal|thorough"))?;
-                a.preset = Some(Preset::parse(v).ok_or("--preset: quick|normal|thorough")?);
+                a.preset = Some(Preset::parse(v).filter(|p| *p != Preset::Sim).ok_or("--preset: quick|normal|thorough")?);
             }
+            "--align" => a.align = true,
             "--quick" => a.preset = Some(Preset::Quick),
             "--thorough" => a.preset = Some(Preset::Thorough),
             "--floor" => {
@@ -122,7 +127,8 @@ CoTuner — автоподбор Curve Optimizer по ядрам (AMD Ryzen 7000
   cotuner info            процессор, карта ядер, текущие CO
   cotuner tune            полный автоподбор (по умолчанию пресет normal)
       --quick | --thorough | --preset quick|normal|thorough
-      --floor -40         не опускаться ниже этого значения (по умолчанию -30; глубже почти никогда не нужно)
+      --floor -25         вручную ограничить поиск (по умолчанию весь диапазон SMU)
+      --align             Voltage Alignment с повторной проверкой
       --margin 2          запас для рекомендуемого профиля (по умолчанию 2)
   cotuner resume          продолжить после краша/остановки
   cotuner status          прогресс / отчёт
@@ -144,7 +150,8 @@ CoTuner — automatic per-core Curve Optimizer tuning (AMD Ryzen 7000)
   cotuner info            CPU, core map, current CO values
   cotuner tune            full auto-tuning (preset normal by default)
       --quick | --thorough | --preset quick|normal|thorough
-      --floor -40         never go below this value (default -30; deeper is almost never needed)
+      --floor -25         optional search limit (default: full supported SMU range)
+      --align             Voltage Alignment with revalidation
       --margin 2          safety margin for the recommended profile (default 2)
   cotuner resume          continue after a crash/stop
   cotuner status          progress / report
@@ -204,6 +211,12 @@ fn run(a: &Args, raw: &[String]) -> Result<(), String> {
     if a.cmd == "help" {
         print!("{}", ui::l(HELP_RU, HELP_EN));
         return Ok(());
+    }
+    if !a.sim && intel::detected() {
+        let dir = data_dir(false)?;
+        ui::log_to(&dir.join("log.txt"));
+        sys::set_stop_file(dir.join("STOP"));
+        return intel::run(a);
     }
     let needs_admin = !a.sim && matches!(a.cmd.as_str(), "menu" | "info" | "tune" | "resume" | "verify" | "stress" | "reset" | "probe" | "sweep" | "apply");
     if needs_admin && !sys::is_elevated() {
@@ -300,11 +313,11 @@ fn golden_checked(topo: &topo::Topology) -> Result<Arc<work::Golden>, String> {
     let lp_b = topo.cores.last().unwrap().lps[0];
     let on = |lp: usize| {
         std::thread::spawn(move || {
-            sys::pin_thread(lp);
-            work::Golden::compute()
+            sys::pin_thread(lp).map(|_| work::Golden::compute())
         })
         .join()
-        .map_err(|_| tr!("сбой при эталонных вычислениях", "reference computation failed"))
+        .map_err(|_| tr!("сбой при эталонных вычислениях", "reference computation failed"))?
+        .ok_or_else(|| tr!("Не удалось закрепить поток на CPU {lp}", "Could not pin thread to CPU {lp}"))
     };
     let ga = on(lp_a)?;
     let gb = on(lp_b)?;
@@ -407,6 +420,7 @@ fn info(a: &Args, dir: PathBuf) -> Result<(), String> {
             sayl!("  Температура CPU (Tctl): {t:.1}°C", "  CPU temperature (Tctl): {t:.1}°C");
         }
     }
+    say!("  {}", ctx.topo.preference_label());
     let cur = ctx.get_all()?;
     sayl!("\n{B} Ядро │ потоки │ APIC    │ CCD │ физ.слот │ CO сейчас{X}", "\n{B} Core │ thread │ APIC    │ CCD │ phys.slot│ CO now{X}");
     for (i, c) in ctx.topo.cores.iter().enumerate() {
@@ -459,8 +473,14 @@ fn tune(a: &Args, dir: PathBuf, preset: Preset) -> Result<(), String> {
     ensure_yc(a, &mut ctx);
     let path = dir.join("state.json");
     let mut st = match State::load(&path) {
+        Some(old) if !old.grouped_search && old.stage != Stage::Done => {
+            let backup = dir.join(format!("state-pre-group-{}.json", sys::now_unix()));
+            std::fs::copy(&path, &backup).map_err(|e| e.to_string())?;
+            sayl!("Изменился метод замера. Начинаю с CO 0. Старый журнал сохранён в {}", "New measurement method. Restarting at CO 0. Old journal saved to {}", backup.display());
+            tuner::new_state(&ctx, preset, a.floor, a.margin)?
+        }
         Some(old) if old.stage != Stage::Done => {
-            sayl!("Найден незаконченный подбор (этап {:?}, крашей {}).", "Found an unfinished tuning (stage {:?}, crashes {}).", old.stage, old.crashes);
+            sayl!("Найден незаконченный подбор (этап {:?}, крашей {}, нижняя граница {}).", "Found an unfinished tuning (stage {:?}, crashes {}, search floor {}).", old.stage, old.crashes, old.floor);
             if ask_yes(ui::l("[Enter] — продолжить его, n — начать заново: ", "[Enter] continue it, n start over: ")) {
                 old
             } else {
@@ -472,9 +492,18 @@ fn tune(a: &Args, dir: PathBuf, preset: Preset) -> Result<(), String> {
             let _ = std::fs::rename(&path, dir.join(format!("state-{}.json", sys::now_unix())));
             tuner::new_state(&ctx, preset, a.floor, a.margin)?
         }
-        None => tuner::new_state(&ctx, preset, a.floor, a.margin)?,
+        None => {
+            if path.exists() {
+                // Legacy runs could finish without a single per-core test.
+                let backup = dir.join(format!("state-legacy-{}.json", sys::now_unix()));
+                std::fs::copy(&path, &backup).map_err(|e| e.to_string())?;
+                sayl!("Старый подбор сохранён в {}. Нужна повторная проверка ядер.", "Old run saved in {}. A new per-core test is required.", backup.display());
+            }
+            tuner::new_state(&ctx, preset, a.floor, a.margin)?
+        }
     };
     if st.stage == Stage::Calibrate && st.running.is_none() {
+        st.align |= a.align;
         if st.original.iter().any(|&v| v != 0) && !a.sim {
             sayl!("\n{R}{B}✗ На процессоре уже стоит Curve Optimizer: {}.{X}", "\n{R}{B}✗ Curve Optimizer is already set on this CPU: {}.{X}", tuner::fmt_vals(&st.original));
             sayl!("  Для подбора нужен чистый старт, иначе после краша ПК загрузится с этими значениями,", "  Tuning needs a clean start: otherwise after a crash the PC boots with these values");
@@ -488,6 +517,10 @@ fn tune(a: &Args, dir: PathBuf, preset: Preset) -> Result<(), String> {
             sayl!("  {Y}--force: продолжаю на твой риск.{X}", "  {Y}--force: continuing at your own risk.{X}");
         }
         sayl!("\n{B}План:{X} пресет {}, ядер {}, примерно {} (+ перезагрузки, если будут краши).", "\n{B}Plan:{X} preset {}, {} cores, about {} (+ reboots if there are crashes).", st.preset.name(), ctx.n(), fmt_secs(tuner::estimate(ctx.n(), st.preset)));
+        if st.align {
+            sayl!("  · Voltage Alignment может уменьшить запас до 1 шага и добавит время на повторную проверку сверх оценки.",
+                  "  · Voltage Alignment may reduce the margin to 1 step and adds revalidation time beyond this estimate.");
+        }
         sayl!("  · закрой игры, браузер, Ryzen Master — фоновая нагрузка мешает тестам;", "  · close games, the browser, Ryzen Master: background load disturbs the tests;");
         sayl!("  · если ПК упадёт/перезагрузится — это нормально, так находится предел. Просто войди в Windows,", "  · if the PC crashes/reboots, that is normal: that is how the limit is found. Just log in to Windows,");
         sayl!("    через ~1 минуту подбор продолжится сам (значения CO после перезагрузки снова как в BIOS);", "    tuning continues by itself a few minutes later (after a reboot CO is back to the BIOS values);");
@@ -519,6 +552,10 @@ fn resume(a: &Args, dir: PathBuf) -> Result<(), String> {
         }
         tuner::status(&st);
         return Ok(());
+    }
+    if !st.grouped_search {
+        if !a.sim { sys::delete_resume_task(); }
+        return Err(tr!("Старые замеры несовместимы. Выбери «Начать подбор» для калибровки с CO 0.", "Old measurements are incompatible. Start a new tuning run from CO 0."));
     }
     if a.auto {
         sayl!("{B}CoTuner{X}: продолжаю подбор после перезагрузки.", "{B}CoTuner{X}: continuing the tuning after a reboot.");

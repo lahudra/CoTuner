@@ -124,6 +124,10 @@ impl Smu {
         self.read_smn(CORE_FUSE_ZEN4 + ccd as u32 * CCD_STRIDE)
     }
 
+    pub fn read_msr(&self, id: u64) -> Option<u64> {
+        self.f17.exec("ioctl_read_msr", &[id], 1).ok()?.first().copied()
+    }
+
     pub fn get_co(&self, ccd: u8, slot: u8) -> Result<i32, String> {
         let r = self.send(CMD_GET_CO, core_mask(ccd, slot))?;
         Ok(decode_margin(r[0] as u64))

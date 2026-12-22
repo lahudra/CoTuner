@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use crate::state::{Preset, Stage, State};
 use crate::{smu, tuner};
 
+pub use crate::intel::detected as is_intel;
+
 pub struct CpuSupport {
     pub brand: String,
     pub codename: &'static str,
@@ -46,6 +48,8 @@ pub struct Summary {
     pub gains: Option<(f64, f64, f64, Option<f64>, Option<f64>)>,
     /// The full text report (same as report.txt) once done.
     pub report: Option<String>,
+    pub effective_mhz: Vec<Option<f64>>,
+    pub preference: Option<String>,
 }
 
 /// Pick the language for strings returned here: true = Russian.
@@ -59,7 +63,7 @@ pub fn summary(dir: &Path) -> Option<Summary> {
     let stage = match st.stage {
         Stage::Calibrate => l("калибровка", "calibration"),
         Stage::PboCheck => l("проверка PBO", "PBO check"),
-        Stage::IdleFloor => l("общий предел всех ядер", "all-core floor"),
+        Stage::Screen => l("предварительный тест по ядрам", "per-core screening"),
         Stage::Search => l("поиск по ядрам", "per-core search"),
         Stage::Validate => l("общая проверка", "all-core validation"),
         Stage::FinalBench => l("финальный замер", "final benchmark"),
@@ -78,6 +82,8 @@ pub fn summary(dir: &Path) -> Option<Summary> {
         safe: cols.as_ref().map(|c| c.safe.clone()),
         max: cols.as_ref().map(|c| c.max.clone()),
         gains: st.gains.as_ref().map(|g| (g.fma, g.ntt, g.single, g.temp_stock, g.temp_profile)),
+        preference: st.preference.as_ref().map(|rank| rank.label()),
+        effective_mhz: st.cores.iter().map(|c| c.validated.map(|k| k.effective)).collect(),
         report: (st.stage == Stage::Done).then(|| tuner::report(&st)),
     })
 }
