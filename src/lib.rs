@@ -450,7 +450,7 @@ fn info(a: &Args, dir: PathBuf) -> Result<(), String> {
     if apic_core == slots && !contiguous {
         sayl!("  {G}APIC ID совпадают с физическими слотами — карта ядер подтверждена.{X}", "  {G}APIC IDs match the physical slots: core map confirmed.{X}");
     } else if contiguous {
-        sayl!("{D}  APIC ID идут подряд (не отражают отключённые ядра) — карта по фьюзам, подтвердится при калибровке.{X}", "{D}  APIC IDs are contiguous (they skip disabled cores): map taken from fuses, confirmed during calibration.{X}");
+        sayl!("{D}  APIC ID идут подряд. Слоты определены по фьюзам, APIC не подтверждает их независимо.{X}", "{D}  Contiguous APIC IDs cannot independently verify the fuse-based slot map.{X}");
     } else {
         sayl!("  {Y}APIC ID ({apic_core:?}) не совпадают со слотами ({slots:?}) — нестандартная топология, сверим при калибровке.{X}", "  {Y}APIC IDs ({apic_core:?}) do not match the slots ({slots:?}): unusual topology, will be checked during calibration.{X}");
     }
@@ -518,13 +518,16 @@ fn tune(a: &Args, dir: PathBuf, preset: Preset) -> Result<(), String> {
             sayl!("  {Y}--force: продолжаю на твой риск.{X}", "  {Y}--force: continuing at your own risk.{X}");
         }
         sayl!("\n{B}План:{X} пресет {}, ядер {}, примерно {} (+ перезагрузки, если будут краши).", "\n{B}Plan:{X} preset {}, {} cores, about {} (+ reboots if there are crashes).", st.preset.name(), ctx.n(), fmt_secs(tuner::estimate(ctx.n(), st.preset)));
+        sayl!("  · пробую CO до {}. На каждом шаге сравню 1T и MT, при повторной просадке остановлюсь на предыдущем CO ядра.",
+              "  · testing offsets down to {}. Each step compares 1T and MT. A repeated drop stops that core at the previous CO.", st.floor);
         if st.align {
             sayl!("  · Voltage Alignment может уменьшить запас до 1 шага и добавит время на повторную проверку сверх оценки.",
                   "  · Voltage Alignment may reduce the margin to 1 step and adds revalidation time beyond this estimate.");
         }
         sayl!("  · закрой игры, браузер, Ryzen Master — фоновая нагрузка мешает тестам;", "  · close games, the browser, Ryzen Master: background load disturbs the tests;");
         sayl!("  · если ПК упадёт/перезагрузится — это нормально, так находится предел. Просто войди в Windows,", "  · if the PC crashes/reboots, that is normal: that is how the limit is found. Just log in to Windows,");
-        sayl!("    через ~1 минуту подбор продолжится сам (значения CO после перезагрузки снова как в BIOS);", "    tuning continues by itself a few minutes later (after a reboot CO is back to the BIOS values);");
+        sayl!("    через 20 с после входа откроется окно, затем начнётся отсчёт 40 с до продолжения.",
+              "    the window opens 20 s after sign-in, then counts down 40 s before resuming.");
         sayl!("  · будь рядом с ПК: после краша нужно войти в систему. Остановить в любой момент: Ctrl+C.", "  · stay near the PC: after a crash you need to log in. Stop at any time: Ctrl+C.");
         if let Ok(evs) = whea::query(30 * 60 * 1000) {
             let k = evs.iter().filter(|e| whea::relevant(e.id)).count();

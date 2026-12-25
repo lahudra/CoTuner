@@ -242,7 +242,7 @@ pub fn create_resume_task(exe: &Path) -> Result<(), String> {
     let host: String = host_args().iter().map(|a| format!("{} ", quote_arg(a))).collect();
     let tr = format!("\"{}\" {host}resume --auto --pause", exe.display());
     let out = Command::new(sys_tool("schtasks.exe"))
-        .args(["/Create", "/F", "/TN", TASK_NAME, "/SC", "ONLOGON", "/RL", "HIGHEST", "/DELAY", "0002:30", "/TR", &tr])
+        .args(["/Create", "/F", "/TN", TASK_NAME, "/SC", "ONLOGON", "/RL", "HIGHEST", "/DELAY", "0000:20", "/TR", &tr])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("schtasks: {e}"))?;

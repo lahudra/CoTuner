@@ -8,6 +8,7 @@ use crate::state::{Preset, Stage, State};
 use crate::{smu, tuner};
 
 pub use crate::intel::detected as is_intel;
+pub use crate::state::{Benchmark, Tolerance};
 
 pub struct CpuSupport {
     pub brand: String,
@@ -46,9 +47,12 @@ pub struct Summary {
     pub max: Option<Vec<i32>>,
     /// Gains of the recommended profile: all-core FMA, NTT, single core; temps stock → profile.
     pub gains: Option<(f64, f64, f64, Option<f64>, Option<f64>)>,
+    pub profile_tolerances: Option<[f64; 3]>,
     /// The full text report (same as report.txt) once done.
     pub report: Option<String>,
     pub effective_mhz: Vec<Option<f64>>,
+    pub benchmarks: Vec<Vec<Benchmark>>,
+    pub tolerances: Vec<Option<Tolerance>>,
     pub preference: Option<String>,
 }
 
@@ -65,6 +69,7 @@ pub fn summary(dir: &Path) -> Option<Summary> {
         Stage::PboCheck => l("проверка PBO", "PBO check"),
         Stage::Screen => l("предварительный тест по ядрам", "per-core screening"),
         Stage::Search => l("поиск по ядрам", "per-core search"),
+        Stage::Benchmark => l("бенчмарк CO по ядрам и на всех потоках", "per-core and all-thread CO benchmark"),
         Stage::Validate => l("общая проверка", "all-core validation"),
         Stage::FinalBench => l("финальный замер", "final benchmark"),
         Stage::Done => l("готово", "done"),
@@ -82,9 +87,12 @@ pub fn summary(dir: &Path) -> Option<Summary> {
         safe: cols.as_ref().map(|c| c.safe.clone()),
         max: cols.as_ref().map(|c| c.max.clone()),
         gains: st.gains.as_ref().map(|g| (g.fma, g.ntt, g.single, g.temp_stock, g.temp_profile)),
+        profile_tolerances: st.gains.as_ref().and_then(|g| g.tolerances),
         preference: st.preference.as_ref().map(|rank| rank.label()),
         effective_mhz: st.cores.iter().map(|c| c.validated.map(|k| k.effective)).collect(),
         report: (st.stage == Stage::Done).then(|| tuner::report(&st)),
+        tolerances: st.cores.iter().map(|ct| ct.tolerance).collect(),
+        benchmarks: st.cores.into_iter().map(|ct| ct.benchmarks).collect(),
     })
 }
 

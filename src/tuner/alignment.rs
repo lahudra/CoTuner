@@ -7,6 +7,7 @@ struct Sample {
     clocks: Clocks,
     temp: f64,
     rate: f64,
+    watts: Option<f64>,
     vid: u8,
 }
 
@@ -14,7 +15,6 @@ impl Sample {
     fn comparable(self, other: Self) -> bool {
         (self.temp - other.temp).abs() <= 3.0
             && (self.clocks.core - other.clocks.core).abs() <= 25.0
-            && (self.clocks.effective - other.clocks.effective).abs() <= self.clocks.core * 0.01
     }
 
     fn holds(self, old: Self) -> bool {
@@ -63,6 +63,7 @@ fn sample(ctx: &Ctx, c: usize, secs: f64) -> Res<Option<Sample>> {
         clocks,
         temp,
         rate,
+        watts: out.watts,
         vid,
     }))
 }
@@ -79,13 +80,7 @@ fn reference(
         .max_by(|&a, &b| {
             rank(a)
                 .cmp(&rank(b))
-                .then_with(|| rows[a].clocks.core.total_cmp(&rows[b].clocks.core))
-                .then_with(|| {
-                    rows[a]
-                        .clocks
-                        .effective
-                        .total_cmp(&rows[b].clocks.effective)
-                })
+                .then_with(|| rows[a].rate.total_cmp(&rows[b].rate))
                 .then_with(|| b.cmp(&a))
         })
 }
@@ -116,6 +111,9 @@ fn refine(ctx: &Ctx, st: &State, profile: &mut [i32]) -> Res<Option<Vec<Clocks>>
     let d = st.preset.dur();
     let mut base = Vec::new();
     ctx.set_all(profile)?;
+    let before = shared_check(ctx, st, &ctx.topo.test_order(), false)?;
+    let Some((base_rate, _)) = before.shared else { return Ok(None) };
+    if before.fail.is_some() { return Ok(None); }
     for c in 0..ctx.n() {
         let Some(row) = sample(ctx, c, d.perf)? else {
             return Ok(None);
@@ -203,11 +201,23 @@ fn refine(ctx: &Ctx, st: &State, profile: &mut [i32]) -> Res<Option<Vec<Clocks>>
             return Ok(None);
         }
     }
-    if shared_check(ctx, st, &ctx.topo.test_order(), false)?
-        .fail
-        .is_some()
-    {
+    let after = shared_check(ctx, st, &ctx.topo.test_order(), false)?;
+    let Some((rate, _)) = after.shared else { return Ok(None) };
+    if after.fail.is_some() || rate < base_rate * 0.99 {
         return Ok(None);
+    }
+    // A closer VID alone must not overrule the validated benchmark pick.
+    for c in 0..ctx.n() {
+        let tol = st.cores[c].tolerance.unwrap_or_default();
+        if final_rows[c].rate < base[c].rate * (1.0 - tol.single) { return Ok(None); }
+        if profile[c] == original[c] { continue; }
+        let row = |value, sample: Sample, multi, watts| Benchmark {
+            value, single: sample.rate, multi, selected: false,
+            efficiency: benchmark::efficiency(sample.rate, sample.watts, multi, watts),
+        };
+        let mut pair = [row(original[c], base[c], base_rate, before.watts),
+                        row(profile[c], final_rows[c], rate, after.watts)];
+        if benchmark::select(&mut pair, tol) != profile[c] { return Ok(None); }
     }
     let mut plan = idle_recipe(ctx, d.idle);
     plan.extend(validate_recipe(ctx, d.validate));
@@ -292,6 +302,7 @@ mod tests {
             },
             temp: 62.,
             rate: 100.,
+            watts: None,
             vid,
         }
     }

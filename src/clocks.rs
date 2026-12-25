@@ -18,10 +18,40 @@ impl Clocks {
     pub fn regressed(self, base: Self) -> bool {
         // Compare like-for-like under load. CoreCOF assumes nominal 100 MHz BCLK.
         // A ratio relative to CO 0 cancels a fixed BCLK error.
-        self.effective < base.effective * 0.99
-            || self.peak < base.peak * 0.99
-            || self.effective / self.core < (base.effective / base.core) * 0.99
+        self.effective / self.core < (base.effective / base.core) * 0.99
     }
+}
+
+/// Package energy across the same steady load as the throughput measurement.
+#[derive(Default)]
+pub struct PackageMeter {
+    first: Option<(Instant, u32)>,
+    last: Option<(Instant, u32)>,
+}
+
+impl PackageMeter {
+    pub fn read(&mut self, smu: &Smu) {
+        if let Some(counter) = smu.read_msr(0xc001_029b) {
+            let sample = (Instant::now(), counter as u32);
+            self.first.get_or_insert(sample);
+            self.last = Some(sample);
+        }
+    }
+
+    pub fn watts(self, smu: &Smu, window: f64) -> Option<f64> {
+        let (start, from) = self.first?;
+        let (end, to) = self.last?;
+        let secs = end.duration_since(start).as_secs_f64();
+        if secs < window * 0.8 { return None; }
+        package_watts(from, to, secs, smu.read_msr(0xc001_0299)?)
+    }
+}
+
+fn package_watts(from: u32, to: u32, secs: f64, units: u64) -> Option<f64> {
+    // AMD ESU encodes joules per tick as 2^-ESU. The package counter wraps at 32 bits.
+    let esu = (units >> 8) & 31;
+    let watts = to.wrapping_sub(from) as f64 / (1u64 << esu) as f64 / secs;
+    (esu != 0 && (1.0..=500.0).contains(&watts)).then_some(watts)
 }
 
 #[derive(Default)]
@@ -182,7 +212,16 @@ mod tests {
         assert!(!Clocks { effective: 5240.0, ..stock }.regressed(stock));
         assert!(Clocks { effective: 5150.0, ..stock }.regressed(stock));
         assert!(Clocks { core: 5400.0, ..stock }.regressed(stock));
-        assert!(Clocks { peak: 5100.0, ..stock }.regressed(stock));
+        assert!(!Clocks { peak: 5100.0, ..stock }.regressed(stock));
+        assert!(!Clocks { core: 5000.0, effective: 4998.0, ..stock }.regressed(stock));
+    }
+
+    #[test]
+    fn energy_wrap_and_missing_or_implausible_measurements() {
+        assert_eq!(package_watts(u32::MAX - 65535, 65536, 2.0, 10 << 8), Some(64.0));
+        assert_eq!(package_watts(0, 0, 1.0, 16 << 8), None);
+        assert_eq!(package_watts(0, 100, 1.0, 0), None);
+        assert_eq!(package_watts(100, 10, 1.0, 16 << 8), None);
     }
 
     #[test]

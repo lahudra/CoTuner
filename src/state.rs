@@ -79,6 +79,7 @@ pub enum Stage {
     PboCheck,
     Screen,
     Search,
+    Benchmark,
     Validate,
     FinalBench,
     Done,
@@ -89,6 +90,7 @@ pub enum RunKind {
     Calibrate,
     PboCheck,
     CoreTest { core: usize, value: i32, phase: Phase },
+    Benchmark { core: usize, value: i32 },
     Validate { core: Option<usize> },
     GroupProbe { cores: Vec<usize>, value: i32 },
     Alignment,
@@ -112,6 +114,22 @@ pub struct Attempt {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Benchmark {
+    pub value: i32,
+    pub single: f64,
+    pub multi: f64,
+    pub efficiency: Option<f64>,
+    pub selected: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+pub struct Tolerance {
+    pub single: f64,
+    pub multi: f64,
+    pub efficiency: f64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct CoreTune {
     pub idx: usize,
     pub ccd: u8,
@@ -123,6 +141,8 @@ pub struct CoreTune {
     pub fail_at: Option<i32>,
     /// Confirmed limit (passed the long test).
     pub limit: Option<i32>,
+    #[serde(default)]
+    pub prime_confirmed: bool,
     pub base_perf: Option<f64>,
     pub baseline: Option<crate::clocks::Clocks>,
     pub validated: Option<crate::clocks::Clocks>,
@@ -130,6 +150,9 @@ pub struct CoreTune {
     pub validate_fails: u32,
     pub unstable_at_zero: bool,
     pub history: Vec<Attempt>,
+    #[serde(default)]
+    pub benchmarks: Vec<Benchmark>,
+    pub tolerance: Option<Tolerance>,
 }
 
 impl CoreTune {
@@ -142,6 +165,7 @@ impl CoreTune {
             last_pass: 0,
             fail_at: None,
             limit: None,
+            prime_confirmed: false,
             base_perf: None,
             baseline: None,
             validated: None,
@@ -149,6 +173,8 @@ impl CoreTune {
             validate_fails: 0,
             unstable_at_zero: false,
             history: Vec::new(),
+            benchmarks: Vec::new(),
+            tolerance: None,
         }
     }
 }
@@ -158,6 +184,7 @@ pub struct Gains {
     pub fma: f64,
     pub ntt: f64,
     pub single: f64,
+    pub tolerances: Option<[f64; 3]>,
     /// Average Tctl during the all-core heavy bench (second half of each run).
     #[serde(default)]
     pub temp_stock: Option<f64>,
@@ -170,6 +197,8 @@ pub struct State {
     pub version: u32,
     #[serde(default)]
     pub grouped_search: bool,
+    #[serde(default)]
+    pub paired_search: bool,
     #[serde(default)]
     pub shared_baseline: Option<(f64,Vec<crate::clocks::Clocks>)>,
     pub preset: Preset,

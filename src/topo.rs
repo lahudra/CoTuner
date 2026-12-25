@@ -121,13 +121,13 @@ fn l3_masks() -> Result<Vec<u64>, String> {
     Ok(out)
 }
 
-fn apic_of(lp: usize) -> u32 {
+fn apic_of(lp: usize) -> Result<u32, String> {
     std::thread::spawn(move || {
-        crate::sys::pin_thread(lp);
-        __cpuid(0x8000_001E).eax
+        crate::sys::pin_thread(lp)?;
+        Some(__cpuid(0x8000_001E).eax)
     })
     .join()
-    .unwrap_or(u32::MAX)
+    .ok().flatten().ok_or_else(|| crate::tr!("Не удалось прочитать APIC на LP {lp}", "Cannot read APIC on LP {lp}"))
 }
 
 pub fn build(smu: Option<&Smu>) -> Result<Topology, String> {
@@ -135,17 +135,26 @@ pub fn build(smu: Option<&Smu>) -> Result<Topology, String> {
     if masks.is_empty() {
         return Err(crate::tr!("не нашёл ядра процессора", "no CPU cores found"));
     }
-    let l3 = l3_masks().unwrap_or_default();
+    let l3 = l3_masks()?;
     let mut cores: Vec<Core> = masks
         .iter()
         .enumerate()
         .map(|(i, &m)| {
-            let ccd = l3.iter().position(|l| l & m != 0).unwrap_or(0) as u8;
+            let ccd = l3.iter().position(|l| l & m == m);
+            if smu.is_some() && ccd.is_none() {
+                return Err(crate::tr!("Не найден CCD ядра {i}", "Cannot identify CCD for core {i}"));
+            }
             let lps = mask_bits(m);
-            let apic = lps.iter().map(|&lp| apic_of(lp)).collect();
-            Core { idx: i, lps, ccd, slot: 0, apic }
+            let apic = lps.iter().copied().map(apic_of).collect::<Result<_, _>>()?;
+            Ok(Core { idx: i, lps, ccd: ccd.unwrap_or(0) as u8, slot: 0, apic })
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
+    if smu.is_some() {
+        let mut ids = std::collections::HashSet::new();
+        if cores.iter().flat_map(|c| &c.apic).any(|id| !ids.insert(*id)) {
+            return Err(crate::tr!("Повторяющиеся APIC ID", "Duplicate APIC IDs"));
+        }
+    }
     let n_ccd = cores.iter().map(|c| c.ccd).max().unwrap_or(0) as usize + 1;
     let mut fuses = vec![None; n_ccd];
     let mut note = None;

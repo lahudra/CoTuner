@@ -4,7 +4,7 @@
 //! 2. Check PBO response at a shallow offset.
 //! 3. Screen each core separately through -10 with built-in workloads.
 //! 4. Refine each limit and run a full individual confirmation.
-//! 5. Recheck T0, idle transitions and mixed loads with the complete profile.
+//! 5. Rank offsets by single and multi-thread throughput before full profile validation.
 //! 6. Compare the validated profile against CO 0.
 //!
 //! Every risky step is journaled to disk first. After a BSOD/reboot the logon task resumes and the
@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod alignment;
+mod benchmark;
 use crate::clocks::{Clocks, Meter};
 use crate::runner::{self, SegSpec};
 use crate::{say, sayl, tr};
@@ -103,6 +104,16 @@ impl Ctx {
     pub fn get_all(&self) -> Result<Vec<i32>, String> {
         (0..self.n()).map(|c| self.get(c)).collect()
     }
+    fn verify_isolated(&self, c: usize, value: i32) -> Result<(), String> {
+        let k = &self.topo.cores[c];
+        let actual = self.get_all()?;
+        ui::log_only(&format!("CO readback core {c} CCD{} slot {} LP{} APIC{}: {actual:?}", k.ccd, k.slot, k.lps[0], k.apic[0]));
+        if actual.iter().enumerate().any(|(i, &v)| v != if i == c { value } else { 0 }) {
+            return Err(tr!("Ожидался CO {value} только на ядре {c}, прочитано {actual:?}",
+                           "Expected CO {value} only on core {c}, read {actual:?}"));
+        }
+        Ok(())
+    }
     pub fn set_all(&self, v: &[i32]) -> Result<(), String> {
         for (c, &x) in v.iter().enumerate() {
             self.set(c, x)?;
@@ -141,6 +152,8 @@ impl Ctx {
 
 type Plan = Vec<(SegSpec, Option<usize>)>;
 
+const PRIME_CONFIRM_SECS: f64 = 65.0;
+
 /// Mixed single-core test: light max-boost load, transitions, heavy FMA, cache traffic, SMT.
 pub fn core_recipe(ctx: &Ctx, c: usize, total: f64) -> Plan {
     let core = &ctx.topo.cores[c];
@@ -168,10 +181,17 @@ pub fn core_recipe(ctx: &Ctx, c: usize, total: f64) -> Plan {
     let cycles = (total / 120.0).round().max(1.0);
     let cyc = total / cycles;
     let mut plan = Vec::new();
-    for _ in 0..cycles as usize {
+    for cycle in 0..cycles as usize {
         for (kind, two, f) in mix {
+            // Restarting Prime95 each cycle discards unfinished FFT self-tests.
+            let secs = if ctx.p95.is_some() && matches!(kind, Kind::P95Sse | Kind::P95Avx2) {
+                if cycle != 0 { continue; }
+                (total * f).max(PRIME_CONFIRM_SECS)
+            } else {
+                cyc * f
+            };
             let lps = if kind == Kind::Rest { Vec::new() } else if two { both.clone() } else { one.clone() };
-            plan.push((SegSpec { kind, lps, secs: cyc * f }, Some(c)));
+            plan.push((SegSpec { kind, lps, secs }, Some(c)));
         }
     }
     plan
@@ -238,9 +258,11 @@ pub struct SeqOut {
     pub aborted: bool,
     /// Rate of the first single-thread INT segment.
     pub perf: Option<f64>,
+    watts: Option<f64>,
     pub clocks: Option<Clocks>,
     pub vid: Option<u8>,
     shared: Option<(f64, Vec<Clocks>)>,
+    p95_passed: [bool; 2],
 }
 
 fn whea_failure(ctx: &Ctx, start: Instant) -> Result<Option<(Option<usize>, String)>, String> {
@@ -270,11 +292,24 @@ pub fn run_seq(
         let seed = splitmix(sys::now_unix() ^ (i as u64).wrapping_mul(0x9E37));
         let measure = spec.kind == Kind::Scalar && spec.lps.len() == 1 && out.perf.is_none();
         let mut meter = Meter::default();
+        let mut package = crate::clocks::PackageMeter::default();
         let warm = (spec.secs * 0.2).min(1.5);
         let mut meters: Vec<_> = if spec.kind == Kind::Fma256 && spec.lps.len() > 1
             && spec.lps == ctx.topo.all_lps() && !ctx.is_sim() {
             ctx.topo.first_lps().into_iter().map(|lp| (lp, Meter::default())).collect()
         } else { Vec::new() };
+        let external_tick = |el: f64| {
+            if spec.lps.len() == 1 && el >= warm {
+                if let Hw::Real(smu) = &ctx.hw { meter.read(smu, spec.lps[0]); }
+            }
+            ui::progress(&tr!(
+                "  {D}{label} │ {:<8} {}T │ {:>3.0}% из {}{X}", "  {D}{label} │ {:<8} {}T │ {:>3.0}% of {}{X}",
+                spec.kind.name(),
+                spec.lps.len(),
+                (100.0 * (done + el) / total).min(100.0),
+                fmt_secs(total)
+            ));
+        };
         let r = if spec.kind == Kind::Rest {
             let t = Instant::now();
             while t.elapsed().as_secs_f64() < spec.secs && !sys::aborted() {
@@ -289,41 +324,27 @@ pub fn run_seq(
             runner::SegResult { aborted: sys::aborted(), ..Default::default() }
         } else if let (Some(p), true) = (&ctx.p95, matches!(spec.kind, Kind::P95Sse | Kind::P95Avx2)) {
             let mode = if spec.kind == Kind::P95Sse { crate::prime95::Mode::Sse } else { crate::prime95::Mode::Avx2 };
-            let r = p.run(mode, &spec.lps, spec.secs, seed, |el| {
-                ui::progress(&tr!(
-                    "  {D}{label} │ {:<8} {}T │ {:>3.0}% из {}{X}", "  {D}{label} │ {:<8} {}T │ {:>3.0}% of {}{X}",
-                    spec.kind.name(),
-                    spec.lps.len(),
-                    (100.0 * (done + el) / total).min(100.0),
-                    fmt_secs(total)
-                ));
-            });
+            let r = p.run(mode, &spec.lps, spec.secs, seed, external_tick)?;
+            if !r.aborted && r.error.is_none() {
+                out.p95_passed[usize::from(spec.kind == Kind::P95Avx2)] |= r.passed > 0;
+                sayl!("  {} · завершено самотестов: {}", "  {} · completed self-tests: {}", spec.kind.name(), r.passed);
+            }
             let lp = if spec.lps.len() <= 2 { spec.lps[0] } else { usize::MAX };
-            runner::SegResult { error: r.error.map(|m| (lp, m)), rate: 0.0, aborted: r.aborted }
+            runner::SegResult { error: r.error.map(|m| (lp, m)), rate: r.passed as f64 / spec.secs, aborted: r.aborted }
         } else if let (Some(yc), true) = (&ctx.yc, matches!(spec.kind, Kind::YcNative | Kind::YcAvx2)) {
             let build = if spec.kind == Kind::YcNative { crate::ycruncher::Build::Native } else { crate::ycruncher::Build::Avx2 };
-            let y = yc.run(build, &spec.lps, spec.secs, |el| {
-                if spec.lps.len() == 1 && el >= warm {
-                    if let Hw::Real(smu) = &ctx.hw { meter.read(smu, spec.lps[0]); }
-                }
-                ui::progress(&tr!(
-                    "  {D}{label} │ {:<8} {}T │ {:>3.0}% из {}{X}", "  {D}{label} │ {:<8} {}T │ {:>3.0}% of {}{X}",
-                    spec.kind.name(),
-                    spec.lps.len(),
-                    (100.0 * (done + el) / total).min(100.0),
-                    fmt_secs(total)
-                ));
-            });
+            let y = yc.run(build, &spec.lps, spec.secs, external_tick);
             if !y.aborted && y.error.is_none() && y.passed == 0 {
                 return Err(tr!("y-cruncher не завершил ни одного теста", "y-cruncher did not finish a test"));
             }
             // One y-cruncher error line does not say which thread failed: blame a core only if it ran on one.
             let lp = if spec.lps.len() <= 2 { spec.lps[0] } else { usize::MAX };
-            runner::SegResult { error: y.error.map(|m| (lp, m)), rate: y.passed as f64, aborted: y.aborted }
+            runner::SegResult { error: y.error.map(|m| (lp, m)), rate: y.passed as f64 / spec.secs, aborted: y.aborted }
         } else {
             runner::run(spec, &ctx.golden, seed, |el| {
             if el >= warm {
                 if let Hw::Real(smu) = &ctx.hw {
+                    if measure || !meters.is_empty() { package.read(smu); }
                     if measure { meter.read(smu, spec.lps[0]); }
                     for (lp,m) in &mut meters { m.read(smu,*lp); }
                 }
@@ -339,7 +360,7 @@ pub fn run_seq(
         };
         done += spec.secs;
         ui::log_only(&format!(
-            "  -> rate {:.1}/s err={:?} aborted={} in {:.1}s",
+            "  -> rate {:.3}/s err={:?} aborted={} in {:.1}s",
             r.rate,
             r.error,
             r.aborted,
@@ -352,6 +373,14 @@ pub fn run_seq(
         if let Some((lp, msg)) = r.error {
             out.fail = Some((ctx.topo.core_of_lp(lp).or(*core), format!("{} — {msg}", spec.kind.name())));
             return Ok(out);
+        }
+        if measure || !meters.is_empty() {
+            if let Hw::Real(smu) = &ctx.hw {
+                out.watts = package.watts(smu, spec.secs - warm);
+            }
+        }
+        if ctx.is_sim() && spec.kind == Kind::Fma256 {
+            out.shared = Some((r.rate, Vec::new()));
         }
         if !meters.is_empty() {
             let clocks: Option<Vec<_>> = meters.into_iter().map(|(_,m)| m.finish_window(spec.secs-warm)).collect();
@@ -368,9 +397,16 @@ pub fn run_seq(
             if let Some(k) = out.clocks {
                 sayl!("  Core {:.2} · T0 Effective {:.2} · P90 {:.2} МГц", "  Core {:.2} · T0 Effective {:.2} · P90 {:.2} MHz", k.core, k.effective, k.peak);
             }
-        } else if spec.lps.len() == 1 && matches!(spec.kind, Kind::YcNative | Kind::YcAvx2) {
+        } else if spec.lps.len() == 1 && !ctx.is_sim() && (
+            (ctx.yc.is_some() && matches!(spec.kind, Kind::YcNative | Kind::YcAvx2))
+            || (ctx.p95.is_some() && matches!(spec.kind, Kind::P95Sse | Kind::P95Avx2))
+        ) {
+            let name = spec.kind.name();
             if let Some(k) = meter.finish_window(spec.secs-warm) {
-                say!("  y-cruncher · Core {:.2} · T0 Effective {:.2} MHz", k.core, k.effective);
+                sayl!("  {name} · Core медиана {:.2} · T0 Effective ср. {:.2} · P90 {:.2} МГц",
+                      "  {name} · Core median {:.2} · T0 Effective avg {:.2} · P90 {:.2} MHz", k.core, k.effective, k.peak);
+            } else {
+                sayl!("  {name} · недостаточно показаний T0", "  {name} · insufficient T0 samples");
             }
         }
         if let Some(failure) = whea_failure(ctx, t0)? {
@@ -443,10 +479,11 @@ fn journal(st: &mut State, path: &Path, kind: RunKind) -> Result<(), String> {
 // ---------------------------------------------------------------- search logic
 
 pub fn next_test(ct: &CoreTune, floor: i32) -> (Phase, i32) {
+    let step = (ct.last_pass - COARSE_STEP).max(floor);
     match ct.phase {
-        Phase::Coarse if ct.last_pass > floor => (Phase::Coarse, (ct.last_pass - COARSE_STEP).max(floor)),
-        Phase::Coarse => (Phase::Confirm, ct.last_pass),
-        Phase::Fine => {
+        Phase::Coarse if ct.last_pass <= floor => (Phase::Confirm, ct.last_pass),
+        Phase::Coarse if ct.fail_at.is_none_or(|bad| step > bad) => (Phase::Coarse, step),
+        Phase::Coarse | Phase::Fine => {
             let lo = ct.fail_at.unwrap_or(floor - 1);
             let hi = ct.last_pass;
             if hi - lo <= 1 {
@@ -545,6 +582,12 @@ fn resolve_journal(st: &mut State, path: &Path) -> Res<()> {
             sayl!("  → ядро {core}, CO {value:+}: записываю как нестабильное", "  → core {core}, CO {value:+}: recorded as unstable");
             apply_outcome(&mut st.cores[core], st.floor, phase, value, false, tr!("краш ({how})", "crash ({how})"), None);
         }
+        RunKind::Benchmark { core, value } => {
+            if let Err(e) = benchmark::reject(st, core, value, how) {
+                st.save(path)?;
+                return Err(e);
+            }
+        }
         RunKind::Validate { core } => bump(st, core, &tr!("краш при общей проверке ({how})", "crash during the all-core check ({how})")),
         RunKind::GroupProbe { cores, value } => {
             if cores.iter().any(|&c| c >= st.cores.len() || next_test(&st.cores[c], st.floor) != (Phase::Coarse,value)) {
@@ -578,6 +621,17 @@ fn scalar(ctx: &Ctx, c: usize, secs: f64) -> Plan {
     vec![(SegSpec { kind: Kind::Scalar, lps: vec![ctx.topo.cores[c].lps[0]], secs }, Some(c))]
 }
 
+fn check_prime_confirmation(c: usize, out: &SeqOut) -> Res<()> {
+    if out.fail.is_none() && !out.p95_passed.iter().all(|&ok| ok) {
+        let mode = if !out.p95_passed[0] { "SSE" } else { "AVX2" };
+        return Err(Stop::Fatal(tr!(
+            "Ядро {c} · Prime95 {mode} не завершил самотест. CO не подтверждён. Повтори через «Продолжить».",
+            "Core {c} · no completed Prime95 {mode} self-test. CO unconfirmed. Retry with Resume."
+        )));
+    }
+    Ok(())
+}
+
 fn run_core(ctx: &Ctx, c: usize, plan: &Plan, gap: f64) -> Res<SeqOut> {
     let out = run_seq(ctx, &tr!("ядро {c}", "core {c}"), plan, gap, &mut |_| Ok(()), &|_| None)?;
     if out.aborted {
@@ -587,6 +641,9 @@ fn run_core(ctx: &Ctx, c: usize, plan: &Plan, gap: f64) -> Res<SeqOut> {
         if other != c {
             return Err(Stop::Fatal(tr!("Ошибка другого ядра {other}: {msg}", "Error on another core {other}: {msg}")));
         }
+    }
+    if ctx.p95.is_some() && plan.iter().any(|(s, _)| matches!(s.kind, Kind::P95Sse | Kind::P95Avx2)) {
+        check_prime_confirmation(c, &out)?;
     }
     Ok(out)
 }
@@ -624,6 +681,7 @@ fn calibrate(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
     sayl!("{B}Этап 1/6 — калибровка при CO 0{X}", "{B}Stage 1/6, CO 0 calibration{X}");
     ctx.set_all(&vec![0; ctx.n()])?;
     journal(st, path, RunKind::Calibrate)?;
+    let mut stock_vid = Vec::with_capacity(ctx.n());
     for c in 0..ctx.n() {
         let stock = scalar(ctx, c, d.perf + 1.0);
         let mut out = run_core(ctx, c, &stock, 0.0)?;
@@ -642,6 +700,7 @@ fn calibrate(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
         }
         st.cores[c].base_perf = out.perf;
         st.cores[c].baseline = out.clocks;
+        stock_vid.push(out.vid);
         if !ctx.is_sim() && out.clocks.is_none() {
             return Err(Stop::Fatal(tr!("Нет надёжного замера T0 ядра {c} при CO 0", "No reliable stock T0 reading on core {c}")));
         }
@@ -650,7 +709,7 @@ fn calibrate(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
         let stock = shared_check(ctx,st,&(0..ctx.n()).collect::<Vec<_>>(),true)?;
         if let Some((_,why)) = stock.fail { return Err(Stop::Fatal(format!("CO 0 · {why}"))); }
         st.shared_baseline = stock.shared;
-        map_probe(ctx, st, path)?;
+        map_probe(ctx, st, path, &stock_vid)?;
     }
     st.running = None;
     st.active_secs += started.elapsed().as_secs_f64();
@@ -660,22 +719,24 @@ fn calibrate(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
 }
 
 /// Probe the map. A positive offset may lower boost, but the response can be inconclusive.
-fn map_probe(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
+fn map_probe(ctx: &Ctx, st: &mut State, path: &Path, stock_vid: &[Option<u8>]) -> Res<()> {
     let d = st.preset.dur();
-    sayl!("  {D}проверка карты ядер: CO +30 (больше напряжения) должен замедлить именно своё ядро{X}", "  {D}core map check: CO +30 (more voltage) must slow down exactly its own core{X}");
+    sayl!("  {D}Проверка карты ядер · скорость и VID при CO 0 и +30{X}", "  {D}Core map check · throughput and VID at CO 0 and +30{X}");
     let mut reacted = Vec::new();
-    for c in 0..ctx.n() {
-        let lp = ctx.topo.cores[c].lps[0];
+    for (c, &base_vid) in stock_vid.iter().enumerate() {
         ctx.set(c, 30)?;
-        let r = bench(ctx, Kind::Scalar, vec![lp], d.perf + 1.0, &tr!("ядро {c} +30", "core {c} +30"));
+        ctx.verify_isolated(c, 30)?;
+        let out = run_core(ctx, c, &scalar(ctx, c, d.perf + 1.0), 0.0)?;
+        ctx.verify_isolated(c, 30)?;
         ctx.set(c, 0)?;
-        let rate = match r? {
-            Ok(x) => x,
-            Err((_, m)) => {
-                sayl!("  {Y}ядро {c}: ошибка даже при +30 ({m}){X}", "  {Y}core {c}: error even at +30 ({m}){X}");
-                continue;
-            }
-        };
+        if let Some((_, m)) = out.fail {
+            return Err(Stop::Fatal(tr!("Ядро {c}: ошибка при +30 ({m})", "Core {c}: error at +30 ({m})")));
+        }
+        let rate = out.perf.filter(|r| r.is_finite() && *r > 0.0)
+            .ok_or_else(|| Stop::Fatal(tr!("Недостоверный замер скорости", "Invalid throughput measurement")))?;
+        if let (Some(a), Some(b)) = (base_vid, out.vid) {
+            sayl!("  Ядро {c} · VID 0 → +30: {a} → {b}", "  Core {c} · VID 0 → +30: {a} → {b}");
+        }
         let base = st.cores[c].base_perf.unwrap_or(rate).max(1e-9);
         let delta = rate / base - 1.0;
         if delta < -0.015 {
@@ -685,15 +746,13 @@ fn map_probe(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
     }
     let n = ctx.n();
     let msg = if reacted.len() == n {
-        tr!("{G}карта ядер подтверждена: каждое ядро реагирует на свой CO{X}", "{G}core map confirmed: each core reacts to its own CO{X}")
+        tr!("{G}На всех ядрах видна реакция скорости на CO +30{X}", "{G}All cores showed a throughput response at CO +30{X}")
     } else if reacted.is_empty() {
         tr!("{D}+30 не влияет на частоту на стоке — проверка неоднозначна, полагаюсь на фьюзы процессора{X}", "{D}+30 does not change the clock at stock: the check is inconclusive, relying on the CPU fuses{X}")
     } else {
         let w = tr!(
-            "на +30 отреагировали не все ядра ({:?} из {n}). Обычно это запас по напряжению, но если итог покажется странным — \
-             сверь нумерацию через cotuner verify после ввода в BIOS.",
-            "not all cores reacted to +30 ({:?} of {n}). Usually that is voltage headroom, but if the result looks odd, \
-             check the numbering with cotuner verify after entering values in BIOS.",
+            "При +30 скорость снизилась более чем на 1,5% на ядрах {:?}. Для остальных карта основана на фьюзах.",
+            "Throughput fell by over 1.5% at +30 on cores {:?}. Other slots rely on the fuse map.",
             reacted
         );
         st.warnings.push(w.clone());
@@ -809,6 +868,7 @@ fn core_test(ctx: &Ctx, st: &mut State, path: &Path, c: usize, phase: Phase, v: 
     journal(st, path, RunKind::CoreTest { core: c, value: v, phase })?;
     // Isolate the candidate. The complete profile gets a separate idle and load test.
     ctx.set(c, v)?;
+    ctx.verify_isolated(c, v)?;
     let t0 = Instant::now();
     // Both recipes begin with a pinned scalar probe. Reject a repeatable loss
     // before starting the remaining loads, especially external confirmation tools.
@@ -821,6 +881,7 @@ fn core_test(ctx: &Ctx, st: &mut State, path: &Path, c: usize, phase: Phase, v: 
     if out.fail.is_none() {
         out.fail = run_core(ctx, c, &rest, d.gap)?.fail;
     }
+    ctx.verify_isolated(c, v)?;
     ctx.set(c, 0)?;
     st.active_secs += t0.elapsed().as_secs_f64();
     st.running = None;
@@ -832,6 +893,9 @@ fn core_test(ctx: &Ctx, st: &mut State, path: &Path, c: usize, phase: Phase, v: 
         say!("  {R}✗ CO {v:+}: {note}{X}");
     }
     apply_outcome(&mut st.cores[c], st.floor, phase, v, ok, note, out.perf);
+    if phase == Phase::Confirm {
+        st.cores[c].prime_confirmed = ok && ctx.p95.is_some();
+    }
     st.save(path)?;
     Ok(())
 }
@@ -953,8 +1017,17 @@ fn shared_check(ctx: &Ctx, st: &State, cores: &[usize], stock: bool) -> Res<SeqO
     unreachable!()
 }
 
-fn group_probe(ctx: &Ctx, st: &mut State, path: &Path, v: i32, cores: Vec<usize>) -> Res<()> {
+fn group_probe(ctx: &Ctx, st: &mut State, path: &Path, v: i32, batch: Vec<usize>) -> Res<()> {
     let d = st.preset.dur();
+    let mut cores = Vec::new();
+    for c in batch {
+        if benchmark::advance(ctx, st, path, c, Phase::Coarse, v)? {
+            cores.push(c);
+        }
+    }
+    if cores.is_empty() {
+        return Ok(());
+    }
     let mut profile = vec![0; ctx.n()];
     for &c in &cores {
         profile[c] = v;
@@ -1076,9 +1149,23 @@ fn next_position(order: &[usize], cursor: usize, cores: &[CoreTune]) -> Option<u
         .find(|&pos| cores[order[pos]].phase != Phase::Done)
 }
 
+fn recheck_unverified_limits(cores: &mut [CoreTune]) {
+    for ct in cores {
+        if ct.phase == Phase::Done && !ct.unstable_at_zero && !ct.prime_confirmed {
+            ct.phase = Phase::Confirm;
+            ct.limit = None;
+            sayl!("  Ядро {} · повторю подтверждение, в журнале нет завершённых самотестов Prime95.",
+                  "  Core {} · repeating confirmation, journal lacks completed Prime95 self-tests.", ct.idx);
+        }
+    }
+}
+
 fn search(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
     sayl!("{B}Этап 4/6 — уточнение и подтверждение по ядрам{X}", "{B}Stage 4/6, per-core refinement and confirmation{X}");
     ctx.set_all(&vec![0; ctx.n()])?;
+    if ctx.p95.is_some() {
+        recheck_unverified_limits(&mut st.cores);
+    }
     let order = ctx.topo.test_order();
     loop {
         if sys::aborted() {
@@ -1098,6 +1185,9 @@ fn search(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
         st.rr = pos;
         let c = order[pos];
         let (phase, v) = next_test(&st.cores[c], st.floor);
+        if phase == Phase::Fine && !benchmark::advance(ctx, st, path, c, phase, v)? {
+            continue;
+        }
         core_test(ctx, st, path, c, phase, v)?;
         if phase == Phase::Confirm {
             print_board(st);
@@ -1112,9 +1202,9 @@ fn search(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
         ));
     }
     let profile: Vec<i32> = st.cores.iter().map(|k| (k.limit.unwrap_or(0) + st.margin).min(0)).collect();
-    sayl!("{G}Пределы найдены.{X} Профиль для общей проверки (предел + запас {}): {}", "{G}Limits found.{X} Profile for the all-core check (limit + margin {}): {}", st.margin, fmt_vals(&profile));
+    sayl!("{G}Пределы найдены.{X} Границы бенчмарка с запасом {}: {}", "{G}Limits found.{X} Benchmark bounds with margin {}: {}", st.margin, fmt_vals(&profile));
     st.profile = Some(profile);
-    st.stage = Stage::Validate;
+    st.stage = Stage::Benchmark;
     st.save(path)?;
     Ok(())
 }
@@ -1197,8 +1287,25 @@ fn validate(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
     Ok(())
 }
 
-fn repeated_drop(rounds: &[[[f64; 3]; 2]; 2]) -> bool {
-    (0..3).any(|j| rounds.iter().all(|pair| pair[1][j] < pair[0][j] * (1.0 - STRETCH)))
+fn paired_tolerances<const N: usize>(rounds: &[[[f64; N]; 2]; 2]) -> [f64; N] {
+    // With two repeats, twice relative MAD is the range divided by the mean.
+    std::array::from_fn(|j| {
+        let noise = |i: usize| {
+            let (a, b) = (rounds[0][i][j], rounds[1][i][j]);
+            (a - b).abs() / (a + b)
+        };
+        (noise(0) + noise(1)).clamp(benchmark::INITIAL, benchmark::MAX_TOLERANCE)
+    })
+}
+
+// The last rate in each sample is the pinned single-thread workload.
+fn repeated_drop<const N: usize>(rounds: &[[[f64; N]; 2]; 2], tol: [f64; N]) -> bool {
+    let st = N - 1;
+    let single_gain = rounds.iter().all(|pair| pair[1][st] > pair[0][st] * (1.0 + tol[st]));
+    (0..N).any(|j| {
+        let limit = if j != st && single_gain { STRETCH } else { tol[j] };
+        rounds.iter().all(|pair| pair[1][j] < pair[0][j] * (1.0 - limit))
+    })
 }
 
 fn final_bench(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
@@ -1255,7 +1362,8 @@ fn final_bench(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
             }
         }
     }
-    if !ctx.is_sim() && repeated_drop(&rounds) {
+    let tol = paired_tolerances(&rounds);
+    if !ctx.is_sim() && repeated_drop(&rounds, tol) {
         ctx.set_all(&zeros)?;
         st.running = None;
         if alignment::rollback(st) {
@@ -1263,12 +1371,12 @@ fn final_bench(ctx: &Ctx, st: &mut State, path: &Path) -> Res<()> {
             st.save(path)?;
             return Ok(());
         }
-        return Err(Stop::Fatal(tr!("Повторная потеря производительности более 2%. Рекомендация не выдана.",
-            "Repeated performance loss over 2%. Recommendation withheld.")));
+        return Err(Stop::Fatal(tr!("Повторная потеря производительности сверх допуска. Рекомендация не выдана.",
+            "Repeated performance loss beyond tolerance. Recommendation withheld.")));
     }
     let g = |j: usize| (rounds[0][1][j] + rounds[1][1][j]) / (rounds[0][0][j] + rounds[1][0][j]) - 1.0;
     let avg = |v: &Vec<f64>| (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64);
-    st.gains = Some(Gains { fma: g(0), ntt: g(1), single: g(2), temp_stock: avg(&temps[0]), temp_profile: avg(&temps[1]) });
+    st.gains = Some(Gains { fma: g(0), ntt: g(1), single: g(2), tolerances: Some(tol), temp_stock: avg(&temps[0]), temp_profile: avg(&temps[1]) });
     ctx.set_all(&st.original.clone())?;
     st.running = None;
     st.active_secs += started.elapsed().as_secs_f64();
@@ -1352,6 +1460,28 @@ pub fn report(st: &State) -> String {
     let _ = writeln!(s);
     wl!(s, "РЕКОМЕНД. — профиль, прошедший общую проверку. Смена буста требует нового подбора.", "RECOMMEND passed profile validation. Tune again after changing boost.");
     wl!(s, "MAX без запаса. SAFE ближе к нулю на 3 пункта. Эти варианты отдельно не проверялись в сборе.", "MAX has no margin. SAFE adds 3 steps. These alternatives were not validated as complete profiles.");
+    if st.cores.iter().any(|ct| !ct.benchmarks.is_empty()) {
+        wl!(s, "\nБенчмарк CO · медиана трёх замеров, ед/с · * выбор до общей проверки и Voltage Alignment",
+            "\nCO benchmark · median of three runs, units/s · * pick before validation and Voltage Alignment");
+        for ct in &st.cores {
+            if let Some(t) = ct.tolerance {
+                wl!(s, "Ядро {} · пороги 1T {:.2}% · MT {:.2}% · эффективность {:.2}%",
+                       "Core {} · thresholds 1T {:.2}% · MT {:.2}% · efficiency {:.2}%",
+                       ct.idx, t.single * 100., t.multi * 100., t.efficiency * 100.);
+            }
+            for b in &ct.benchmarks {
+                let mark = if b.selected { '*' } else { ' ' };
+                let _ = write!(s, " {mark} Core {:>2} · CO {:+3} · 1T {:>10.1} · MT FMA {:>10.1}", ct.idx, b.value, b.single, b.multi);
+                if ct.tolerance.is_some() {
+                    match b.efficiency {
+                        Some(e) => wl!(s, " · {:.2} ед/Дж", " · {:.2} units/J", e),
+                        None => wl!(s, " · нет показаний энергии", " · energy unavailable"),
+                    }
+                } else { let _ = writeln!(s); }
+            }
+        }
+        let _ = writeln!(s);
+    }
     for ct in &st.cores {
         if let (Some(base), Some(now)) = (ct.baseline, ct.validated) {
             wl!(s, "Ядро {} · МГц (CO 0 → профиль) · Core {:.2} → {:.2} · T0 Effective {:.2} → {:.2} · T0 P90 {:.2} → {:.2}",
@@ -1367,6 +1497,10 @@ pub fn report(st: &State) -> String {
             g.ntt * 100.0,
             g.single * 100.0
         );
+        if let Some([f, n, s1]) = g.tolerances {
+            wl!(s, "Пороги профиля · FMA {:.2}% · NTT {:.2}% · 1T {:.2}%",
+                "Profile thresholds · FMA {:.2}% · NTT {:.2}% · 1T {:.2}%", f*100., n*100., s1*100.);
+        }
         if let (Some(a), Some(b)) = (g.temp_stock, g.temp_profile) {
             wl!(s, "Температура при нагрузке на все ядра: сток {a:.1}°C → профиль {b:.1}°C ({:+.1}°C)", "Temperature under all-core load: stock {a:.1}°C → profile {b:.1}°C ({:+.1}°C)", b - a);
         }
@@ -1407,10 +1541,31 @@ fn finish(ctx: &Ctx, st: &mut State, _path: &Path) -> Res<()> {
     Ok(())
 }
 
+fn resume_paired_search(st: &mut State) {
+    if st.paired_search {
+        return;
+    }
+    st.paired_search = true;
+    if !matches!(st.stage, Stage::Screen | Stage::Search) {
+        return;
+    }
+    // Keep previous failures as bisection bounds. Old passes lack isolated rates.
+    for ct in &mut st.cores {
+        if ct.last_pass < 0 && !ct.prime_confirmed {
+            ct.phase = Phase::Coarse;
+            ct.last_pass = 0;
+            ct.limit = None;
+        }
+    }
+    sayl!("  Проверяю старые шаги заново от CO 0 с парными замерами. Прошлые ошибки сохранены.",
+          "  Rechecking offsets missing paired measurements from CO 0. Previous failures retained.");
+}
+
 fn run_inner(ctx: &Ctx, st: &mut State, path: &Path, interactive: bool) -> Res<()> {
     st.preference = ctx.topo.preference.clone();
     say!("  {}", ctx.topo.preference_label());
     resolve_journal(st, path)?;
+    resume_paired_search(st);
     if !ctx.is_sim() && st.stage != Stage::Done {
         if let Ok(exe) = std::env::current_exe() {
             if let Err(e) = sys::create_resume_task(&exe) {
@@ -1427,6 +1582,7 @@ fn run_inner(ctx: &Ctx, st: &mut State, path: &Path, interactive: bool) -> Res<(
             Stage::PboCheck => pbo_check(ctx, st, path, interactive)?,
             Stage::Screen => screen(ctx, st, path)?,
             Stage::Search => search(ctx, st, path)?,
+            Stage::Benchmark => benchmark::run(ctx, st, path)?,
             Stage::Validate => validate(ctx, st, path)?,
             Stage::FinalBench if st.align => alignment::run(ctx, st, path)?,
             Stage::FinalBench => final_bench(ctx, st, path)?,
@@ -1485,6 +1641,7 @@ pub fn new_state(ctx: &Ctx, preset: Preset, floor: i32, margin: i32) -> Result<S
     Ok(State {
         version: VERSION,
         grouped_search: true,
+        paired_search: true,
         shared_baseline: None,
         preset,
         floor,
@@ -1525,7 +1682,14 @@ pub fn estimate(n: usize, p: Preset) -> f64 {
     let group = d.coarse + 6.0 * overhead;
     let short = coarse * (d.perf + 0.1 * d.coarse + 2.0 * overhead + group / n.max(1.0))
         + 2.0 * (d.fine + 5.0 * overhead);
-    let per_core = short + d.confirm + 3.0 * d.perf + 2.0;
+    // Include CO 0 and the margin-adjusted boundary as well as passed coarse steps.
+    let sample = d.perf + d.coarse * 0.2 + 2.0 * overhead;
+    let paired = (coarse + 2.0) * 2.0 * sample;
+    let ranking = (coarse + 1.0) * 3.0 * sample;
+    let prime_extra = if p == Preset::Sim { 0.0 } else {
+        (PRIME_CONFIRM_SECS - d.confirm * 0.12).max(0.) + (PRIME_CONFIRM_SECS - d.confirm * 0.03).max(0.)
+    };
+    let per_core = short + paired + d.confirm + prime_extra + 3.0 * d.perf + 2.0 + ranking;
     (n * per_core + d.idle + d.validate + 22.0 * d.bench) * 1.08
 }
 
@@ -1593,8 +1757,9 @@ pub fn verify(ctx: &Ctx, preset: Preset) -> Result<(), String> {
         let j = VerifyJournal { core, boot: sys::boot_time() };
         std::fs::write(&jpath, serde_json::to_string(&j).unwrap()).map_err(|e| e.to_string())
     };
-    let out = run_seq(ctx, "verify", &plan, d.gap, &mut on_seg, &|_| None)?;
+    let out = run_seq(ctx, "verify", &plan, d.gap, &mut on_seg, &|_| None);
     let _ = std::fs::remove_file(&jpath);
+    let out = out?;
     sys::mark_cleaned();
     if out.aborted {
         sayl!("{Y}Проверка прервана.{X}", "{Y}Check interrupted.{X}");
@@ -1636,6 +1801,7 @@ pub fn stress(ctx: &Ctx, per_core: f64, test: &str) -> Result<(), String> {
     );
     let jpath = ctx.dir.join("verify.json");
     let mut failed: Vec<(usize, String)> = Vec::new();
+    let mut incomplete = false;
     for (c, core) in ctx.topo.cores.iter().enumerate() {
         let mut plan = scalar(ctx, c, 5.0);
         for &(kind, share) in &kinds {
@@ -1650,9 +1816,10 @@ pub fn stress(ctx: &Ctx, per_core: f64, test: &str) -> Result<(), String> {
             let j = VerifyJournal { core, boot: sys::boot_time() };
             std::fs::write(&jpath, serde_json::to_string(&j).unwrap()).map_err(|e| e.to_string())
         };
-        let out = run_seq(ctx, &tr!("ядро {c}", "core {c}"), &plan, 0.0, &mut on_seg, &|_| None)?;
+        let out = run_seq(ctx, &tr!("ядро {c}", "core {c}"), &plan, 0.0, &mut on_seg, &|_| None);
+        let _ = std::fs::remove_file(&jpath);
+        let out = out?;
         if out.aborted {
-            let _ = std::fs::remove_file(&jpath);
             sayl!("{Y}Прервано.{X}", "{Y}Interrupted.{X}");
             return Ok(());
         }
@@ -1662,6 +1829,11 @@ pub fn stress(ctx: &Ctx, per_core: f64, test: &str) -> Result<(), String> {
                 "Core {c}: missing T0 or gap to Core Clock above 2%"));
         }
         match out.fail {
+            None if test != "yc" && !out.p95_passed.iter().all(|&passed| passed) => {
+                incomplete = true;
+                sayl!("  {Y}Ядро {c}: не во всех режимах Prime95 завершён самотест.{X}",
+                      "  {Y}Core {c}: a Prime95 mode did not finish a self-test.{X}");
+            }
             None => sayl!("  {G}✓ ядро {c} (CO {:+}): без ошибок{X}", "  {G}✓ core {c} (CO {:+}): no errors{X}", cur[c]),
             Some((_, m)) => {
                 sayl!("  {R}✗ ядро {c} (CO {:+}): {m}{X}", "  {R}✗ core {c} (CO {:+}): {m}{X}", cur[c]);
@@ -1676,6 +1848,9 @@ pub fn stress(ctx: &Ctx, per_core: f64, test: &str) -> Result<(), String> {
             sayl!("{R}→ ядро {c}: подними CO на 2 ближе к нулю ({:+}) и повтори.{X}", "{R}→ core {c}: raise CO by 2 towards zero ({:+}) and repeat.{X}", (cur[*c] + 2).min(0));
         }
         return Err(tr!("Стресс-тест не пройден", "Stress test failed"));
+    }
+    if incomplete {
+        return Err(tr!("Неполный тест Prime95. Увеличь время проверки.", "Incomplete Prime95 self-tests. Increase the test duration."));
     }
     if ctx.get_all()? != cur {
         return Err(tr!("CO изменился во время теста", "CO changed during stress test"));
@@ -1701,6 +1876,59 @@ mod tests {
             assert!(tests < 60, "search does not terminate for limit {limit}");
         }
         (ct.limit.unwrap(), tests)
+    }
+
+    #[test]
+    fn incomplete_prime_is_not_a_pass_or_a_hardware_failure() {
+        let mut out = SeqOut::default();
+        for passed in [[false, false], [true, false], [false, true]] {
+            out.p95_passed = passed;
+            assert!(matches!(check_prime_confirmation(1, &out), Err(Stop::Fatal(_))));
+            assert!(out.fail.is_none());
+        }
+        out.p95_passed = [true, true];
+        assert!(check_prime_confirmation(1, &out).is_ok());
+        out.p95_passed = [false, false];
+        out.fail = Some((Some(1), "rounding error".into()));
+        assert!(check_prime_confirmation(1, &out).is_ok());
+        assert!(out.fail.is_some());
+    }
+
+    #[test]
+    fn paired_search_resumes_without_retrying_a_known_failure() {
+        let mut ct = CoreTune::new(2, 0, 3);
+        ct.last_pass = -48;
+        ct.phase = Phase::Confirm;
+        ct.fail_at = Some(-49);
+        let mut st: State = serde_json::from_value(serde_json::json!({
+            "version": VERSION, "preset": "Normal", "floor": -50, "margin": 2,
+            "cpu": "test", "sim": true, "stage": "Search", "cores": [ct],
+            "original": [0], "validate_rounds": 0, "warnings": [], "crashes": 2,
+            "rr": 0, "started": 0, "active_secs": 0.0
+        })).unwrap();
+        resume_paired_search(&mut st);
+        assert_eq!(next_test(&st.cores[0], -50), (Phase::Coarse, -5));
+        st.cores[0].last_pass = -45;
+        resume_paired_search(&mut st);
+        assert_eq!(next_test(&st.cores[0], -50), (Phase::Fine, -47));
+        assert_eq!(st.crashes, 2);
+    }
+
+    #[test]
+    fn resume_rechecks_only_unverified_limits() {
+        let mut old = CoreTune::new(1, 0, 1);
+        old.last_pass = -49;
+        old.fail_at = Some(-50);
+        apply_outcome(&mut old, -50, Phase::Confirm, -49, true, String::new(), None);
+        let mut verified = old.clone();
+        verified.prime_confirmed = true;
+        let mut cores = [old, verified];
+        recheck_unverified_limits(&mut cores);
+        assert_eq!(cores[0].limit, None);
+        assert_eq!(next_test(&cores[0], -50), (Phase::Confirm, -49));
+        assert_eq!(cores[0].fail_at, Some(-50));
+        assert_eq!(cores[1].limit, Some(-49));
+        assert_eq!(cores[1].phase, Phase::Done);
     }
 
     #[test]
@@ -1770,9 +1998,10 @@ mod tests {
         let shared = plan.iter().map(|(s,_)| s.secs+d.gap).sum::<f64>() + d.coarse*0.2 + d.gap;
         assert!((shared-d.coarse-6.0*d.gap).abs()<1e-6);
         assert!(plan.iter().all(|(s,_)|matches!(s.kind, Kind::Bursty|Kind::Idle|Kind::Rest|Kind::NttL2)));
-        let secs = 6.0*2.0*(d.perf+1.0) + 4.0*d.bench + d.coarse*0.2
+        let paired = 6.0*2.0*2.0*(d.perf+d.coarse*0.2+2.0*d.gap);
+        let secs = paired + 6.0*2.0*(d.perf+1.0) + 4.0*d.bench + d.coarse*0.2
             + 2.0*(6.0*(d.perf+d.coarse*0.1+2.0*d.gap)+shared);
-        assert!(secs < 360.0);
+        assert!((secs - 448.6).abs() < 0.1);
         let base = Clocks {core:4900.0,effective:4895.0,peak:4900.0};
         assert!(!shared_drop(Clocks{core:4700.0,effective:4695.0,..base},base));
         assert!(shared_drop(Clocks{effective:4700.0,..base},base));
@@ -1783,9 +2012,22 @@ mod tests {
         let mut rates = [[[100.0; 3]; 2]; 2];
         rates[0][1][0] = 96.0;
         rates[1][1][1] = 95.0;
-        assert!(!repeated_drop(&rates));
+        assert!(!repeated_drop(&rates, paired_tolerances(&rates)));
         rates[1][1][0] = 97.0;
-        assert!(repeated_drop(&rates));
+        assert!(repeated_drop(&rates, paired_tolerances(&rates)));
+    }
+
+    #[test]
+    fn negligible_single_gain_cannot_hide_a_repeatable_multi_loss() {
+        let mut rates = [[[100.; 3], [99., 100., 100.2]]; 2];
+        rates[0][1][1] = 105.;
+        let tol = paired_tolerances(&rates);
+        assert_eq!(tol, [0.005, 0.015, 0.005]);
+        assert!(repeated_drop(&rates, tol));
+        for pair in &mut rates { pair[1][2] = 101.; }
+        assert!(!repeated_drop(&rates, tol));
+        for pair in &mut rates { pair[1][0] = 97.; }
+        assert!(repeated_drop(&rates, tol));
     }
 
     #[test]
